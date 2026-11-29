@@ -10,6 +10,8 @@ from dataclasses import dataclass
 
 from tree_sitter import Node
 
+from .syntax_tree import parse
+
 _JS = frozenset({"javascript", "typescript", "tsx"})
 SUPPORTED = _JS | {"python", "rust", "go"}
 _COMMENTS = frozenset({"comment", "line_comment", "block_comment"})
@@ -27,18 +29,7 @@ _GO_SEPARATORS = frozenset(
         "interface_type",
     }
 )
-_RUST_ARM_VALUES = frozenset(
-    {
-        "scoped_identifier",
-        "integer_literal",
-        "float_literal",
-        "boolean_literal",
-        "char_literal",
-        "string_literal",
-        "raw_string_literal",
-        "unit_expression",
-    }
-)
+_RUST_DIVERGING = frozenset({"return_expression", "break_expression", "continue_expression"})
 _CLOSING = frozenset({")", "]", "}", ">"})
 _GO_NUMBER = re.compile(r"^0([BOX])|([EP])(?=[+-]?[0-9_]+i?$)")
 _JS_QUOTE = re.compile(rb"\\.|[\x22\x27]", re.DOTALL)
@@ -170,8 +161,21 @@ def _ordinary_children(node: Node, children: list[Node], grammar: str) -> Iterat
     code = (i for i in range(len(children) - 1, -1, -1) if children[i].type not in _COMMENTS)
     last = next(code, -1)
     trailing_comma = next(code, -1) if last >= 0 and children[last].type in _CLOSING else -1
+    skip_to = 0
     for i, child in enumerate(children):
+        if i < skip_to:
+            continue
         kind = child.type
+        if grammar == "rust" and kind in {"use_declaration", "attribute_item"}:
+            run = _rust_use_run(children, i)
+            if run is not None:
+                skip_to, event = run
+                yield event
+                continue
+        if grammar == "rust" and kind == "line_comment":
+            skip_to, event = _rust_comment_run(children, i)
+            yield event
+            continue
         if grammar in _JS:
             if kind == ";" and node.type != "for_statement" and node.type != "empty_statement":
                 continue
@@ -180,8 +184,10 @@ def _ordinary_children(node: Node, children: list[Node], grammar: str) -> Iterat
         elif grammar == "go" and kind == ";" and node.type in _GO_SEPARATORS:
             continue
         if kind == "," and i == trailing_comma:
+            # Only a one-element tuple needs its trailing comma: `(x,)` is a tuple, `(x)` is not.
             tuple_like = node.type in {"tuple_expression", "tuple_type", "tuple_pattern", "tuple"}
-            if not tuple_like and (node.type != "array" or i > 0 and children[i - 1].is_named):
+            single = tuple_like and sum(c.is_named and c.type not in _COMMENTS for c in children) == 1
+            if not single and (node.type != "array" or i > 0 and children[i - 1].is_named):
                 continue
         if grammar == "python" and node.type in {"parenthesized_expression", "with_clause"} and kind in {"(", ")"}:
             continue
@@ -276,19 +282,55 @@ def _events(node: Node, grammar: str) -> Iterator[Event]:
     if kind in {"named_imports", "use_list"} and not any(child.type in _COMMENTS for child in children):
         yield _sorted_items(node, node.named_children, grammar)
         return
+    if grammar == "rust":
+        if (args := _rust_macro_args(node)) is not None:
+            # rustfmt formats macro arguments that parse as expressions; compare them as such.
+            base = node.start_point.row
+            yield _event(node, kind)
+            for row, token in _events(args, grammar):
+                yield row + base, token
+            yield node.end_point.row, ("/" + kind, b"")
+            return
+        if kind == "integer_literal" and _text(node)[:2] in (b"0x", b"0X"):
+            yield _event(node, kind, _text(node).lower())  # hex_literal_case
+            return
+        if kind in {"tuple_pattern", "tuple_struct_pattern"}:
+            yield from _rust_tuple_pattern(node, children)
+            return
+        if kind == "block":
+            # `{ return x }` ≡ `{ return x; }`: a diverging tail has type `!` either way.
+            code = [i for i, child in enumerate(children) if child.type not in _COMMENTS]
+            if len(code) >= 2:
+                tail = children[code[-2]]
+                if tail.type == "expression_statement" and tail.named_child_count == 1:
+                    expr = tail.named_children[0]
+                    if expr.type in _RUST_DIVERGING:
+                        yield _event(node, kind)
+                        yield from _ordinary_children(node, [expr if c == tail else c for c in children], grammar)
+                        yield node.end_point.row, ("/" + kind, b"")
+                        return
     if grammar == "rust" and kind == "match_arm":
         yield _event(node, kind)
         value = node.child_by_field_name("value")
         for child in children:
             if child.type == ",":
                 continue
-            if child == value and child.type == "block" and child.child_count == 3:
-                tail = child.children[1]
-                if tail.type in _RUST_ARM_VALUES:
-                    child = tail
+            # rustfmt blocks long arms: `_ => f(x),` ≡ `_ => { f(x) },` and `_ => return x,` ≡ `_ => { return x; },`.
+            if child == value and (inner := _rust_block_value(child)) is not None:
+                child = inner
             yield from _events(child, grammar)
         yield node.end_point.row, ("/" + kind, b"")
         return
+    if grammar == "rust" and kind == "closure_expression" and node.child_by_field_name("return_type") is None:
+        # rustfmt wraps a multi-line closure body in a block: `|| expr` and `|| { expr }` are one closure.
+        body = node.child_by_field_name("body")
+        tail = None if body is None else _rust_block_value(body)
+        if tail is not None and tail.type not in _RUST_DIVERGING:
+            yield _event(node, kind)
+            for child in children:
+                yield from _events(tail if child == body else child, grammar)
+            yield node.end_point.row, ("/" + kind, b"")
+            return
     if not children:
         yield _event(node, kind, _text(node))
         return
@@ -302,6 +344,138 @@ def _events(node: Node, grammar: str) -> Iterator[Event]:
     yield from _ordinary_children(node, children, grammar)
     if grammar != "python":
         yield node.end_point.row, ("/" + kind, b"")
+
+
+def _rust_comment_run(children: list[Node], start: int) -> tuple[int, Event]:
+    """One event for the line comments on consecutive lines from `start` sharing a marker, as words.
+
+    `wrap_comments` rewraps a run of `//`, `///`, or `//!` lines; like the lexer (`reformat._Stream`),
+    the comparison keeps only the marker and the words.
+    """
+
+    def marker(text: bytes) -> bytes:
+        if text.startswith(b"///") and not text.startswith(b"////"):
+            return b"///"
+        return b"//!" if text.startswith(b"//!") else b"//"
+
+    first = marker(_text(children[start]))
+    words: list[bytes] = []
+    i, row = start, children[start].start_point.row
+    while i < len(children):
+        child = children[i]
+        text = _text(child)
+        if child.type != "line_comment" or marker(text) != first or child.start_point.row != row:
+            break
+        words.extend(text[len(first) :].split())
+        i, row = i + 1, row + 1
+    return i, (children[start].start_point.row, ("line_comment", first + b"\x01" + b" ".join(words)))
+
+
+def _rust_macro_args(node: Node) -> Node | None:
+    """A macro call's `(…)`/`[…]` token tree re-parsed as call arguments/an array, when it parses.
+
+    Rows of the returned node count from the token tree's first line.
+    """
+    parent = node.parent
+    if node.type != "token_tree" or parent is None or parent.type != "macro_invocation" or not node.children:
+        return None
+    opener = node.children[0].type
+    if opener not in ("(", "["):
+        return None
+    root = parse(b"fn _f(){_m" + _text(node) + b";}" if opener == "(" else b"fn _f(){" + _text(node) + b";}", "rust")
+    body = root.named_children[0].child_by_field_name("body") if root is not None and root.named_child_count else None
+    statements = [child for child in body.named_children if child.type not in _COMMENTS] if body is not None else []
+    if len(statements) != 1 or statements[0].type != "expression_statement":
+        return None
+    expr = statements[0].named_children[0]
+    if opener == "(":
+        return expr.child_by_field_name("arguments") if expr.type == "call_expression" else None
+    return expr if expr.type == "array_expression" else None
+
+
+def _rust_use_run(children: list[Node], start: int) -> tuple[int, Event] | None:
+    """One event for the sibling `use` items from `start`, as the sorted multiset of imported paths.
+
+    rustfmt's `imports_granularity` merges, splits, and regroups `use` items, so a run compares by
+    `(attributes, visibility, path)` per imported name. Returns the end index and the event, or None
+    when `start` does not begin a run (an attribute on something else, or a comment inside a `use`).
+    """
+    entries: list[tuple[bytes, bytes, bytes]] = []
+    i, n = start, len(children)
+    while i < n:
+        j = i
+        while j < n and children[j].type == "attribute_item":
+            j += 1
+        if j == n or children[j].type != "use_declaration":
+            break
+        decl = children[j]
+        text = _text(decl)
+        if b"//" in text or b"/*" in text:
+            break
+        attrs = b"\n".join(_squash(_text(child)) for child in children[i:j])
+        vis = next((_squash(_text(c)) for c in decl.named_children if c.type == "visibility_modifier"), b"")
+        argument = decl.child_by_field_name("argument")
+        if argument is None:
+            break
+        entries.extend((attrs, vis, path) for path in _use_paths(argument, b""))
+        i = j + 1
+    if i == start:
+        return None
+    return i, (children[start].start_point.row, ("use_run", repr(sorted(entries)).encode()))
+
+
+def _squash(text: bytes) -> bytes:
+    return b" ".join(text.replace(b"::", b" :: ").split()).replace(b" :: ", b"::")
+
+
+def _use_paths(node: Node, prefix: bytes) -> Iterator[bytes]:
+    """Flatten a `use` tree into full paths: `a::{b, c::{self, d}}` → `a::b`, `a::c`, `a::c::d`."""
+    if node.type == "scoped_use_list":
+        path, items = node.child_by_field_name("path"), node.child_by_field_name("list")
+        inner = prefix + (_squash(_text(path)) if path is not None else b"") + b"::"
+        if items is not None:
+            yield from _use_paths(items, inner)
+    elif node.type == "use_list":
+        for item in node.named_children:
+            yield from _use_paths(item, prefix)
+    else:
+        yield (prefix + _squash(_text(node))).removesuffix(b"::self")
+
+
+def _rust_tuple_pattern(node: Node, children: list[Node]) -> Iterator[Event]:
+    """Tuple pattern events with two or more trailing `_` read as `..` (`condense_wildcard_suffixes`)."""
+    items = [i for i, child in enumerate(children) if child.is_named or child.type == "_"]
+    run = 0
+    while run < len(items) and children[items[len(items) - 1 - run]].type == "_":
+        run += 1
+    cut = items[len(items) - run] if run else len(children)
+    if run < 2 or any(child.type in _COMMENTS for child in children[cut:]):
+        yield _event(node, node.type)
+        yield from _ordinary_children(node, children, "rust")
+        yield node.end_point.row, ("/" + node.type, b"")
+        return
+    yield _event(node, node.type)
+    yield from _ordinary_children(node, children[:cut], "rust")
+    row = children[cut].start_point.row
+    yield row, ("remaining_field_pattern", b"")
+    yield row, ("..", b"..")
+    yield row, ("/remaining_field_pattern", b"")
+    yield node.end_point.row, (")", b")")
+    yield node.end_point.row, ("/" + node.type, b"")
+
+
+def _rust_block_value(block: Node) -> Node | None:
+    """Return the value a rustfmt-added block wraps: `{ expr }`, or `{ return x; }` (as `return x`)."""
+    if block.type != "block" or block.child_count != 3:
+        return None
+    tail = block.children[1]
+    if tail.type == "expression_statement" and tail.named_child_count == 1:
+        # Without `;` it is a block-like tail (`{ if a { b } else { c } }`), the block's value.
+        expr = tail.named_children[0]
+        return expr if expr.type in _RUST_DIVERGING or tail.child_count == 1 else None
+    if tail.type in _COMMENTS or tail.type.endswith(("_statement", "_declaration", "_item")):
+        return None
+    return tail
 
 
 def _comments(node: Node) -> Iterator[Event]:

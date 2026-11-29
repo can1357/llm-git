@@ -5,6 +5,7 @@ import json
 from dataclasses import replace
 from typing import Any
 
+import httpx
 import lgit.api as api_module
 import pytest
 from lgit.config import CommitConfig
@@ -68,6 +69,51 @@ def test_openai_request_reasoning_effort() -> None:
     low = api_module.OneShotSpec(operation="changelog", model="m", user_prompt="diff", reasoning_effort="low")
     assert api_module._openai_request(config, low)["reasoning_effort"] == "low"
     assert "reasoning_effort" not in api_module._anthropic_request(config, low)
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_typed_reply_uses_json_mode_without_requiring_gateway_support(supported: bool) -> None:
+    requests = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        requests.append(payload)
+        if not supported and "response_format" in payload:
+            return httpx.Response(400, json={"error": {"param": "response_format", "code": "unsupported_parameter"}})
+        content = '{"order":"current_then_incoming"}'
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}, "finish_reason": "stop"}]})
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(server)) as client:
+            token = api_module._ONESHOT_CLIENT.set(client)
+            try:
+                response = await api_module.run_oneshot(
+                    CommitConfig(cache_enabled=False, max_retries=1),
+                    replace(_summary_spec(), strict_json=True, user_prompt="Choose an order in JSON."),
+                )
+            finally:
+                api_module._ONESHOT_CLIENT.reset(token)
+        assert response.output == {"order": "current_then_incoming"}
+
+    asyncio.run(run())
+    assert [r.get("response_format") for r in requests] == (
+        [{"type": "json_object"}] if supported else [{"type": "json_object"}, None]
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('Both additions belong in the list.\n\n```json\n{"order":"both"}\n```', {"order": "both"}),
+        ('{"order":"first"}\n```json\n{"order":"second"}\n```', None),
+        ('Two options:\n```json\n{"a":1}\n```\n```json\n{"a":2}\n```', None),
+        ('Result:\n```json\n{"a":1,"a":2}\n```', None),
+        ('Result:\n```json\n{"a":1}\n```\nnot my answer', None),
+    ],
+)
+def test_typed_response_accepts_only_an_unambiguous_terminal_json_frame(text, expected) -> None:
+    result = api_module._parse_content_fallback("rebase_worker", "rebase-worker", text, strict_json=True)
+    assert result.output == expected
 
 
 def test_env_flag_value_enabled_uses_boolean_semantics() -> None:

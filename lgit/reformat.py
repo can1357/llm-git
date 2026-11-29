@@ -60,6 +60,9 @@ from .git import (
 )
 from .syntax_tree import parse, unordered_runs
 
+# Grammars where every block is braced, so bracket depth tells re-indentation from re-nesting.
+_BRACED = frozenset({"rust", "go"})
+
 
 @dataclass(frozen=True, slots=True)
 class _Syntax:
@@ -249,6 +252,8 @@ _MERGE_GAP = 2
 _LOOKAHEAD = 8
 # Largest side (in lines) of a mixed region searched for a formatting-only head and tail.
 _EDGE_LIMIT = 40
+# Clusters tried together when one alone is not formatting-only (see `_extract_regions`).
+_JOIN_LIMIT = 4
 # Words after which `/` opens a JS regex literal.
 _REGEX_KEYWORDS = frozenset("return typeof case do else in of new delete void throw instanceof yield await".split())
 # Words after which `(` opens a parenthesized expression (where `(x,)` is a tuple), not a call.
@@ -717,7 +722,7 @@ def _reformat_document(
         new.split("\n"),
         ((norm_old, norm_new),),
         valid,
-        guard_mixed=False,
+        guard=None,
         retry_independently=True,
     )
 
@@ -813,13 +818,44 @@ def _reformat_regions(old: str, new: str, syntax: _Syntax, old_root: Node | None
                 return False
         return _normalize(_lex(text, syntax), syntax) == expected
 
+    if old_tree is not None and grammar in _BRACED:
+        guard = partial(_same_depth, old_lex, new_lex)
+    else:
+        guard = partial(_keeps_layout, old_lines, new_lines)
     return _extract_regions(
         old_lines,
         new_lines,
         key_pairs,
         valid,
-        guard_mixed=True,
+        guard=guard,
         retry_independently=old_tree is not None,
+    )
+
+
+def _keeps_layout(old_lines: list[str], new_lines: list[str], i1: int, i2: int, j1: int, j2: int) -> bool:
+    """Whether a piece keeps its first line's indentation and does more than re-indent or add/drop lines."""
+
+    if i1 == i2 or j1 == j2:
+        return False
+    first_old, first_new = old_lines[i1], new_lines[j1]
+    if first_old[: len(first_old) - len(first_old.lstrip())] != first_new[: len(first_new) - len(first_new.lstrip())]:
+        return False
+    return [line.lstrip() for line in old_lines[i1:i2]] != [line.lstrip() for line in new_lines[j1:j2]]
+
+
+def _same_depth(old_lex: list[_Line], new_lex: list[_Line], i1: int, i2: int, j1: int, j2: int) -> bool:
+    """Whether a piece sits at the same bracket depth in both files, so it was not wrapped in a new block.
+
+    Only sound where every block is braced (Rust, Go): re-indenting code in place is then formatting
+    even when its first line's indentation changes.
+    """
+
+    if i1 == i2 or j1 == j2:
+        return False
+    return all(
+        len(old_lex[i].groups) == len(new_lex[j].groups)
+        for i, j in ((i1, j1), (i2, j2))
+        if i < len(old_lex) and j < len(new_lex)
     )
 
 
@@ -829,22 +865,13 @@ def _extract_regions(
     key_pairs: tuple[_KeyPair, ...],
     valid: Callable[[str], bool],
     *,
-    guard_mixed: bool,
+    guard: Callable[[int, int, int, int], bool] | None,
     retry_independently: bool,
 ) -> str:
+    """Splice formatting-only regions of `old_lines` → `new_lines`; inside mixed clusters, only pieces `guard` accepts."""
+
     def equivalent(i1: int, i2: int, j1: int, j2: int) -> bool:
         return any(old_key(i1, i2) == new_key(j1, j2) for old_key, new_key in key_pairs)
-
-    def standalone(i1: int, i2: int, j1: int, j2: int) -> bool:
-        if i1 == i2 or j1 == j2:
-            return False
-        first_old, first_new = old_lines[i1], new_lines[j1]
-        if (
-            first_old[: len(first_old) - len(first_old.lstrip())]
-            != first_new[: len(first_new) - len(first_new.lstrip())]
-        ):
-            return False
-        return [line.lstrip() for line in old_lines[i1:i2]] != [line.lstrip() for line in new_lines[j1:j2]]
 
     def mixed(i1: int, i2: int, j1: int, j2: int, keys: tuple[_KeyPair, ...]) -> Iterable[_Region]:
         """Align changed lines lexically first, then by parser keys in the unmatched spans."""
@@ -905,13 +932,22 @@ def _extract_regions(
     ]
     whole: list[_Region] = []
     pieces: list[_Region] = []
-    for cluster in _clusters(changes):
-        (i1, _, j1, _), (_, i2, _, j2) = cluster[0], cluster[-1]
-        if equivalent(i1, i2, j1, j2):
-            whole.append((i1, i2, j1, j2))
-            continue
-        for region in cluster:
-            pieces.extend(piece for piece in mixed(*region, key_pairs) if not guard_mixed or standalone(*piece))
+    clusters = list(_clusters(changes))
+    k = 0
+    while k < len(clusters):
+        # A rewrite can span unchanged lines (a `use` merged into one further down): try joining a
+        # cluster with the next few before taking it apart.
+        i1, _, j1, _ = clusters[k][0]
+        for m in range(k, min(k + _JOIN_LIMIT, len(clusters))):
+            _, i2, _, j2 = clusters[m][-1]
+            if equivalent(i1, i2, j1, j2):
+                whole.append((i1, i2, j1, j2))
+                k = m + 1
+                break
+        else:
+            for region in clusters[k]:
+                pieces.extend(piece for piece in mixed(*region, key_pairs) if guard is None or guard(*piece))
+            k += 1
 
     if not whole and not pieces:
         return "\n".join(old_lines)
@@ -921,12 +957,21 @@ def _extract_regions(
         if valid(text):
             return text
     if retry_independently and len(all_regions) > 1:
-        # A false positive (e.g. a JSX text edit) should not poison independent formatting.
-        safe = [region for region in all_regions if valid(splice([region]))]
+        # A false positive (e.g. a JSX text edit) should not poison independent formatting: bisect
+        # it out, so a few bad regions cost O(bad · log n) parses rather than one per region.
+        def keep(accepted: list[_Region], candidates: list[_Region]) -> list[_Region]:
+            if not candidates:
+                return accepted
+            if valid(splice(accepted + candidates)):
+                return accepted + candidates
+            if len(candidates) == 1:
+                return accepted
+            mid = len(candidates) // 2
+            return keep(keep(accepted, candidates[:mid]), candidates[mid:])
+
+        safe = keep([], sorted(all_regions))
         if safe:
-            text = splice(safe)
-            if valid(text):
-                return text
+            return splice(safe)
     return "\n".join(old_lines)
 
 

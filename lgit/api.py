@@ -6,13 +6,16 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from hashlib import sha256
 from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from jinja2 import Template
@@ -59,6 +62,7 @@ _CONTEXT_LENGTH_MARKERS = (
     "too many tokens",
 )
 _JSON_CACHE_PREFIX = "\x00json:"
+_ONESHOT_CLIENT: ContextVar[httpx.AsyncClient | None] = ContextVar("oneshot_client", default=None)
 
 
 class OneShotSource(StrEnum):
@@ -92,6 +96,10 @@ class OneShotSpec:
     debug: OneShotDebug | Mapping[str, Any] | str | Path | None = None
     cacheable: bool = True
     reasoning_effort: str | None = None
+    user_prefix: str = ""
+    timeout_secs: float | None = None
+    strict_json: bool = False
+    cache_validator: Callable[[OneShotResponse], bool] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +110,23 @@ class OneShotResponse:
     source: OneShotSource
     text_content: str | None = None
     stop_reason: str | None = None
+
+
+@asynccontextmanager
+async def oneshot_pool(config: CommitConfig, *, parallelism: int) -> AsyncIterator[None]:
+    """Share transport across a bounded operation and initialize its cache only on first use."""
+    if _ONESHOT_CLIENT.get() is not None:
+        yield
+        return
+    async with httpx.AsyncClient(
+        timeout=_oneshot_timeout(config),
+        limits=httpx.Limits(max_connections=parallelism, max_keepalive_connections=parallelism),
+    ) as client:
+        token = _ONESHOT_CLIENT.set(client)
+        try:
+            yield
+        finally:
+            _ONESHOT_CLIENT.reset(token)
 
 
 async def run_oneshot(
@@ -137,6 +162,8 @@ async def run_oneshot(
     )
     if not built.model:
         built = replace(built, model=resolve_model_name(config.analysis_model))
+    if _ONESHOT_CLIENT.get() is not None and config.cache_enabled:
+        llm_cache.LlmCache.init(config)
     response = await _run_oneshot_response(config, built)
     return response if return_response else response.output
 
@@ -529,7 +556,8 @@ async def _run_oneshot_response(config: CommitConfig, spec: OneShotSpec) -> OneS
             if idx == len(candidates) - 1:
                 raise
             fallback = candidates[idx + 1]
-            style.warn(f"{spec.operation}: {candidate} failed ({_fallback_reason(exc)}); falling back to {fallback}")
+            reason = type(exc).__name__ if spec.strict_json else _fallback_reason(exc)
+            style.warn(f"{spec.operation}: {candidate} failed ({reason}); falling back to {fallback}")
     raise LgitError(f"No model candidates configured for {spec.operation}")
 
 
@@ -548,9 +576,11 @@ async def _run_oneshot_attempt(config: CommitConfig, spec: OneShotSpec) -> OneSh
             decoded = decode_cache_payload(spec.tool_name, spec.operation, entry.response)
             if decoded is not None:
                 output, text = decoded
-                pricing.record_saved(entry.cost_usd)
-                profile.print_llm_progress(lambda: f"cache hit {spec.operation} ({spec.model})")
-                return OneShotResponse(output=output, source=OneShotSource.CACHE, text_content=text)
+                cached = OneShotResponse(output=output, source=OneShotSource.CACHE, text_content=text)
+                if spec.cache_validator is None or spec.cache_validator(cached):
+                    pricing.record_saved(entry.cost_usd)
+                    profile.print_llm_progress(lambda: f"cache hit {spec.operation} ({spec.model})")
+                    return cached
 
     attempts = max(1, config.max_retries)
     request_json = ""
@@ -563,8 +593,10 @@ async def _run_oneshot_attempt(config: CommitConfig, spec: OneShotSpec) -> OneSh
             request_json = json.dumps(request, ensure_ascii=False, default=_json_default)
             if not response_text.strip():
                 raise _RetryableResponse("empty response body")
-            response = _parse_oneshot_response(mode, spec.tool_name, spec.operation, response_text)
-            if cache_entry is not None:
+            response = _parse_oneshot_response(
+                mode, spec.tool_name, spec.operation, response_text, strict_json=spec.strict_json
+            )
+            if cache_entry is not None and (spec.cache_validator is None or spec.cache_validator(response)):
                 payload = encode_cache_payload(response.source, response.output, response.text_content)
                 if payload is not None:
                     cache_entry[0].put(cache_entry[1], spec.model or "", spec.operation, request_json, payload, cost)
@@ -595,7 +627,7 @@ async def _run_oneshot_attempt(config: CommitConfig, spec: OneShotSpec) -> OneSh
 async def _send_oneshot(
     config: CommitConfig, spec: OneShotSpec, mode: ResolvedApiMode
 ) -> tuple[dict[str, Any], str, float | None]:
-    timeout = httpx.Timeout(float(config.request_timeout_secs), connect=float(config.connect_timeout_secs))
+    timeout = _oneshot_timeout(config, spec.timeout_secs)
     headers = {"content-type": "application/json"}
     api_key = config.api_key
     if mode == ResolvedApiMode.CHAT_COMPLETIONS:
@@ -615,10 +647,26 @@ async def _send_oneshot(
     _save_debug(spec.debug, "request", request)
     profile.print_llm_progress(lambda: f"query {spec.operation} model={spec.model}")
     start = time.monotonic()
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(url, headers=headers, json=request)
+    pool = _ONESHOT_CLIENT.get()
+
+    async def post(client: httpx.AsyncClient) -> httpx.Response:
+        reply = await client.post(url, headers=headers, json=request, timeout=timeout)
+        if "response_format" in request and _unsupported_json_mode(reply):
+            # Some otherwise compatible gateways don't implement JSON mode. Keep
+            # the exact same prompt and strict validator on the unformatted call.
+            _record_spend(spec, reply, reply.text, persist=config.cache_enabled)
+            del request["response_format"]
+            _save_debug(spec.debug, "request", request)
+            return await client.post(url, headers=headers, json=request, timeout=timeout)
+        return reply
+
+    if pool is None:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await post(client)
+    else:
+        response = await post(pool)
     text = response.text
-    cost = _record_spend(spec, response, text)
+    cost = _record_spend(spec, response, text, persist=config.cache_enabled)
     profile.print_llm_progress(
         lambda: (
             f"response {spec.operation} status={response.status_code} elapsed={time.monotonic() - start:.2f}s size={len(text)}B"
@@ -636,7 +684,25 @@ async def _send_oneshot(
     return request, text, cost
 
 
-def _record_spend(spec: OneShotSpec, response: httpx.Response, text: str) -> float | None:
+def _oneshot_timeout(config: CommitConfig, cap: float | None = None) -> httpx.Timeout:
+    timeout = float(config.request_timeout_secs)
+    connect = float(config.connect_timeout_secs)
+    return httpx.Timeout(
+        timeout if cap is None else min(timeout, cap), connect=connect if cap is None else min(connect, cap)
+    )
+
+
+def _oneshot_user(spec: OneShotSpec) -> str:
+    return f"{spec.user_prefix}\n\n{spec.user_prompt}" if spec.user_prefix else spec.user_prompt
+
+
+def _record_spend(
+    spec: OneShotSpec,
+    response: httpx.Response,
+    text: str,
+    *,
+    persist: bool = True,
+) -> float | None:
     """Record token usage and cost for one real API response; returns the cost when known."""
     reported = _header_cost(response.headers.get("x-litellm-response-cost"))
     usage = None
@@ -650,7 +716,7 @@ def _record_spend(spec: OneShotSpec, response: httpx.Response, text: str) -> flo
         return None
     usage = usage or pricing.TokenUsage()
     cost = pricing.record_usage(spec.model or "", usage, reported)
-    sink = llm_cache.LlmCache.instance()
+    sink = llm_cache.LlmCache.instance() if persist else None
     if sink is not None:
         sink.record_usage(spec.model or "", spec.operation, usage, cost)
     return cost
@@ -665,12 +731,32 @@ def _header_cost(raw: str | None) -> float | None:
         return None
 
 
+def _unsupported_json_mode(response: httpx.Response) -> bool:
+    if response.status_code not in (400, 422):
+        return False
+    message = response.text.casefold()
+    return "response_format" in message and any(
+        term in message
+        for term in (
+            "unsupported",
+            "not supported",
+            "does not support",
+            "unknown parameter",
+            "unknown field",
+            "unrecognized",
+            "extra_forbidden",
+        )
+    )
+
+
 def _openai_request(config: CommitConfig, spec: OneShotSpec) -> dict[str, Any]:
     messages = []
     if spec.system_prompt.strip():
         messages.append({"role": "system", "content": spec.system_prompt})
-    messages.append({"role": "user", "content": spec.user_prompt})
+    messages.append({"role": "user", "content": _oneshot_user(spec)})
     request: dict[str, Any] = {"model": spec.model, "messages": messages}
+    if spec.strict_json:
+        request["response_format"] = {"type": "json_object"}
     if spec.reasoning_effort:
         request["reasoning_effort"] = spec.reasoning_effort
     prompt_cache_key = _openai_prompt_cache_key(config, spec)
@@ -681,25 +767,32 @@ def _openai_request(config: CommitConfig, spec: OneShotSpec) -> dict[str, Any]:
 
 def _anthropic_request(config: CommitConfig, spec: OneShotSpec) -> dict[str, Any]:
     prompt_caching = _anthropic_prompt_caching_enabled(config)
+    content = (
+        [_anthropic_text(spec.user_prefix, True), _anthropic_text(f"\n\n{spec.user_prompt}", False)]
+        if spec.user_prefix and prompt_caching
+        else [_anthropic_text(_oneshot_user(spec), prompt_caching)]
+    )
     request: dict[str, Any] = {
         "model": spec.model,
         "max_tokens": ANTHROPIC_REQUIRED_MAX_TOKENS,
-        "messages": [{"role": "user", "content": [_anthropic_text(spec.user_prompt, prompt_caching)]}],
+        "messages": [{"role": "user", "content": content}],
     }
     if spec.system_prompt.strip():
-        request["system"] = [_anthropic_text(spec.system_prompt, prompt_caching)]
+        request["system"] = [_anthropic_text(spec.system_prompt, prompt_caching and not spec.user_prefix)]
     return request
 
 
 def _parse_oneshot_response(
-    mode: ResolvedApiMode, tool_name: str, operation: str, response_text: str
+    mode: ResolvedApiMode, tool_name: str, operation: str, response_text: str, *, strict_json: bool = False
 ) -> OneShotResponse:
     if mode == ResolvedApiMode.CHAT_COMPLETIONS:
         body = json.loads(response_text)
-        choices = body.get("choices") or []
-        if not choices:
+        choices = body.get("choices") if isinstance(body, dict) else None
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise LgitError(f"API returned empty response for {operation}")
-        message = choices[0].get("message") or {}
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise LgitError(f"API returned an invalid message for {operation}")
         if refusal := message.get("refusal"):
             raise LgitError(f"Model refused {operation}: {refusal}")
         content = message.get("content")
@@ -707,16 +800,51 @@ def _parse_oneshot_response(
             raise LgitError(f"No {operation} found in API response")
         if not str(content).strip():
             raise _RetryableResponse("empty content")
-        return _parse_content_fallback(tool_name, operation, str(content))
+        finish_reason = choices[0].get("finish_reason")
+        if strict_json and finish_reason in ("length", "content_filter", "tool_calls"):
+            return OneShotResponse(None, OneShotSource.PLAIN_TEXT_CONTENT, stop_reason=finish_reason)
+        return _parse_content_fallback(tool_name, operation, str(content), strict_json=strict_json)
 
     text_content, stop_reason = _extract_anthropic_content(response_text)
     if not text_content.strip():
         raise _RetryableResponse("empty content")
-    response = _parse_content_fallback(tool_name, operation, text_content)
+    if strict_json and stop_reason in ("max_tokens", "refusal", "tool_use"):
+        return OneShotResponse(None, OneShotSource.PLAIN_TEXT_CONTENT, stop_reason=stop_reason)
+    response = _parse_content_fallback(tool_name, operation, text_content, strict_json=strict_json)
     return OneShotResponse(response.output, response.source, response.text_content, stop_reason)
 
 
-def _parse_content_fallback(tool_name: str, operation: str, content: str) -> OneShotResponse:
+def _parse_content_fallback(
+    tool_name: str, operation: str, content: str, *, strict_json: bool = False
+) -> OneShotResponse:
+    if strict_json:
+        # Typed operations distinguish an invalid model result from transport failure.
+        if len(content) > 256_000:
+            return OneShotResponse(None, OneShotSource.PLAIN_TEXT_CONTENT)
+        candidate = content.strip()
+        prefix, marker, frame = candidate.partition("```")
+        if (
+            marker
+            and prefix
+            and prefix.endswith("\n")
+            and not any(char in prefix for char in "{}[]")
+            and frame.lower().startswith("json\n")
+            and frame.count("```") == 1
+            and frame.endswith("```")
+        ):
+            # A single explicitly delimited final answer. Never search free
+            # prose for executable JSON or choose between competing answers.
+            candidate = marker + frame
+        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)```", candidate, re.IGNORECASE | re.DOTALL)
+        try:
+            value = json.loads(
+                fenced[1] if fenced else candidate,
+                object_pairs_hook=_strict_json_object,
+                parse_constant=_reject_json_constant,
+            )
+        except ValueError, RecursionError:
+            return OneShotResponse(None, OneShotSource.PLAIN_TEXT_CONTENT, content)
+        return OneShotResponse(value, OneShotSource.OUTPUT_JSON_PARSE, content)
     try:
         return OneShotResponse(_parse_json_payload(content), OneShotSource.OUTPUT_JSON_PARSE, content)
     except (json.JSONDecodeError, ValueError, TypeError) as json_error:
@@ -727,6 +855,17 @@ def _parse_content_fallback(tool_name: str, operation: str, content: str) -> One
         if parsed is None:
             raise LgitError(f"Failed to parse {operation} content JSON: {json_error}") from json_error
         return OneShotResponse(parsed, OneShotSource.PLAIN_TEXT_CONTENT, content)
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"non-JSON constant {value}")
+
+
+def _strict_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
 
 
 def _parse_plain_text(tool_name: str, content: str) -> Any:
@@ -838,19 +977,21 @@ def _resolved_mode(config: CommitConfig, model: str) -> ResolvedApiMode:
 
 
 def _build_cache_entry(config: CommitConfig, spec: OneShotSpec) -> tuple[Any, str] | None:
-    if not spec.cacheable:
+    if not spec.cacheable or (_ONESHOT_CLIENT.get() is not None and not config.cache_enabled):
         return None
     cache_obj = llm_cache.LlmCache.instance()
     if cache_obj is None:
         return None
     mode = str(_resolved_mode(config, spec.model or ""))
+    if spec.strict_json:
+        mode = f"{mode}:strict-json:{config.api_base_url.rstrip('/')}"
     key = llm_cache.compute_key(
         llm_cache.CacheMaterial(
             operation=spec.operation,
             model=spec.model or "",
             tool_name=spec.tool_name,
             system_prompt=spec.system_prompt,
-            user_prompt=spec.user_prompt,
+            user_prompt=_oneshot_user(spec),
             api_mode=mode,
             reasoning_effort=spec.reasoning_effort,
         )
@@ -866,7 +1007,7 @@ def _record_failure(
     response: str,
     error: Exception,
 ) -> None:
-    sink = llm_cache.LlmCache.instance()
+    sink = llm_cache.LlmCache.instance() if config.cache_enabled else None
     if sink is None and cache_entry is not None:
         sink = cache_entry[0]
     if sink is not None:
@@ -883,7 +1024,7 @@ def _anthropic_text(text: str, cache: bool) -> dict[str, Any]:
 
 
 def _anthropic_prompt_caching_enabled(config: CommitConfig) -> bool:
-    return "anthropic.com" in config.api_base_url.lower()
+    return urlsplit(config.api_base_url).hostname == "api.anthropic.com"
 
 
 def _anthropic_messages_url(base_url: str) -> str:
@@ -892,9 +1033,11 @@ def _anthropic_messages_url(base_url: str) -> str:
 
 
 def _openai_prompt_cache_key(config: CommitConfig, spec: OneShotSpec) -> str | None:
-    base_url = config.api_base_url.lower()
-    if not spec.system_prompt.strip() or "api.openai.com" not in base_url:
+    if not spec.system_prompt.strip() or urlsplit(config.api_base_url).hostname != "api.openai.com":
         return None
+    if spec.user_prefix:
+        digest = sha256(f"{spec.model}\n{spec.system_prompt}\n{spec.user_prefix}".encode()).hexdigest()
+        return f"lgit:{digest[:58]}"
     return f"llm-git:v1:{spec.model}:{spec.prompt_family}"
 
 
@@ -1040,6 +1183,7 @@ __all__ = [
     "OneShotResponse",
     "OneShotSource",
     "OneShotSpec",
+    "oneshot_pool",
     "decode_cache_payload",
     "encode_cache_payload",
     "fallback_summary",

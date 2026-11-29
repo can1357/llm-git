@@ -372,6 +372,96 @@ def test_reformat_only_applies_formatting_and_nothing_else(old: str, new: str, s
             False,
             id="python-import-binding-order",
         ),
+        pytest.param(
+            RS,
+            "fn f() { a.ok_or_else(|| e(x))?; }\n",
+            "fn f() {\n\ta.ok_or_else(|| {\n\t\te(\n\t\t\tx,\n\t\t)\n\t})?;\n}\n",
+            True,
+            id="rust-closure-body-braces",
+        ),
+        pytest.param(
+            RS,
+            "fn f() { a.ok_or_else(|| e(x))?; }\n",
+            "fn f() { a.ok_or_else(|| { e(x); })?; }\n",
+            False,
+            id="rust-closure-body-statement",
+        ),
+        pytest.param(
+            RS,
+            "fn f() { let v = vec![row(|a| g(a)), row(|a| h(a, 1,))]; }\n",
+            "fn f() { let v = vec![row(|a| {\n\tg(a)\n}), row(|a| h(a, 1))]; }\n",
+            True,
+            id="rust-macro-arguments-as-expressions",
+        ),
+        pytest.param(
+            RS,
+            "fn f() { let v = vec![row(|a| g(a))]; }\n",
+            "fn f() { let v = vec![row(|a| g(b))]; }\n",
+            False,
+            id="rust-macro-argument-changed",
+        ),
+        pytest.param(
+            RS,
+            'fn f() { match x { 1 => tr!("k", v = n,), _ => return Err(e), } }\n',
+            'fn f() { match x { 1 => { tr!("k", v = n) }, _ => { return Err(e); }, } }\n',
+            True,
+            id="rust-match-arm-call-and-return-braces",
+        ),
+        pytest.param(
+            RS,
+            "fn f() { match x { _ => if a { b } else { c }, } }\n",
+            "fn f() { match x { _ => {\n\tif a { b } else { c }\n}, } }\n",
+            True,
+            id="rust-match-arm-if-braces",
+        ),
+        pytest.param(
+            RS,
+            "fn f() { let Some(n) = x else { return }; }\n",
+            "fn f() { let Some(n) = x else {\n\treturn;\n}; }\n",
+            True,
+            id="rust-diverging-tail-semicolon",
+        ),
+        pytest.param(RS, "fn f() { { g() } }\n", "fn f() { { g(); } }\n", False, id="rust-value-tail-semicolon"),
+        pytest.param(RS, "fn f() { let t = (a, b); }\n", "fn f() { let t = (a, b,); }\n", True, id="rust-tuple-comma"),
+        pytest.param(RS, "fn f() { let t = (x,); }\n", "fn f() { let t = (x); }\n", False, id="rust-one-tuple-comma"),
+        pytest.param(
+            RS, "const M: u32 = 0xDEAD_BEEF;\n", "const M: u32 = 0xdead_beef;\n", True, id="rust-hex-literal-case"
+        ),
+        pytest.param(
+            RS,
+            "fn f() { match t { (a, _, _) => a, S(b, _, _) => b } }\n",
+            "fn f() { match t { (a, ..) => a, S(b, ..) => b } }\n",
+            True,
+            id="rust-condensed-wildcards",
+        ),
+        pytest.param(
+            RS,
+            "fn f() { match t { (a, _) => a } }\n",
+            "fn f() { match t { (a, ..) => a } }\n",
+            False,
+            id="rust-one-wildcard",
+        ),
+        pytest.param(
+            RS,
+            "use std::fmt;\n#[cfg(windows)]\nuse std::path::Path;\nuse std::path::{self, PathBuf};\n",
+            "#[cfg(windows)]\nuse std::path::Path;\nuse std::{\n\tfmt,\n\tpath::{self, PathBuf},\n};\n",
+            True,
+            id="rust-merged-imports",
+        ),
+        pytest.param(
+            RS,
+            "use std::fmt;\n#[cfg(windows)]\nuse std::path::Path;\n",
+            "use std::{fmt, path::Path};\n",
+            False,
+            id="rust-merged-imports-drop-attribute",
+        ),
+        pytest.param(
+            RS,
+            "fn f() {\n\t// SAFETY: a null buffer asks Windows for the required size.\n\tg();\n}\n",
+            "fn f() {\n\t// SAFETY: a null buffer asks Windows for the\n\t// required size.\n\tg();\n}\n",
+            True,
+            id="rust-rewrapped-line-comment",
+        ),
     ],
 )
 def test_syntax_sensitive_formatting(suffix: str, old: str, new: str, accepted: bool) -> None:
@@ -397,6 +487,26 @@ def test_reformat_only_takes_formatting_lines_out_of_a_mixed_region() -> None:
     new = "x(1, 2);\nlet a = 2;\ny(3);\n"
 
     assert reformat_only(old, new, _SYNTAX_BY_SUFFIX[TS]) == "x(1, 2);\nlet a = 1;\ny(3);\n"
+
+
+def test_rust_reindent_and_rewrites_survive_an_unrelated_content_change() -> None:
+    old = (
+        "use a::b;\nuse a::c;\n\nfn f() {\n   // one long comment that rustfmt wraps\n   g(|| h(1));\n"
+        "   let x = 1;\n}\n"
+    )
+    new = (
+        "use a::{b, c};\n\nfn f() {\n\t// one long comment that\n\t// rustfmt wraps\n\tg(|| {\n\t\th(1)\n\t});\n"
+        "\tlet x = 2;\n}\n"
+    )
+
+    assert reformat_only(old, new, _SYNTAX_BY_SUFFIX[RS]) == new.replace("x = 2", "x = 1").replace("\tlet", "   let")
+
+
+def test_rust_reindent_into_a_new_block_stays_pending() -> None:
+    old = "fn f() {\n\tg();\n\th();\n}\n"
+    new = "fn f() {\n\tif ok {\n\t\tg();\n\t\th();\n\t}\n}\n"
+
+    assert reformat_only(old, new, _SYNTAX_BY_SUFFIX[RS]) == old
 
 
 def test_reformat_only_leaves_indentation_that_follows_a_content_change() -> None:

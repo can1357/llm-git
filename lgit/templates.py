@@ -26,6 +26,9 @@ PROMPT_CATEGORIES = (
     "summary-rewrite",
     "compose-intent",
     "compose-bind",
+    "rebase-worker",
+    "rebase-oracle",
+    "rebase-endpoint",
     "synthesis",
 )
 
@@ -346,6 +349,12 @@ def render_compose_bind_prompt(
     return render_prompt_parts("compose-bind.md", template_content, context)
 
 
+def render_rebase_prompt(category: str, request: str, *, prompts_dir: Path | None = None) -> PromptParts:
+    """Render a rebase request's changing portion separately from its wire-level cached prefix."""
+    template_content = load_template_file(category, prompts_dir=prompts_dir)
+    return render_prompt_parts(f"{category}.md", template_content, {"request": request})
+
+
 def load_template_file(category: str, *, prompts_dir: Path | None = None) -> str:
     """Load a prompt from an explicit or configured override directory, else the packaged resource."""
 
@@ -428,4 +437,5 @@ __all__ = [
     "render_synthesis_prompt",
     "render_compose_intent_prompt",
     "render_compose_bind_prompt",
+    "render_rebase_prompt",
 ]

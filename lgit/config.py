@@ -21,6 +21,7 @@ from .models import (
     default_classifier_hint,
     default_types,
 )
+from .rebase_config import RebaseDrivers, parse_rebase_drivers
 
 DEFAULT_API_BASE_URL = "http://localhost:4000"
 DEFAULT_ANALYSIS_MODEL = "claude-opus-4.8"
@@ -74,6 +75,18 @@ _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
 
+@dataclass(frozen=True, slots=True)
+class RebaseCheck:
+    """A targeted verification command authorized for one repository."""
+
+    repo: Path
+    name: str
+    paths: tuple[str, ...]
+    argv: tuple[str, ...]
+    cwd: str = "."
+    timeout: int = 60
+
+
 @dataclass(slots=True)
 class CommitConfig:
     """Runtime configuration loaded from defaults, TOML, and environment."""
@@ -98,6 +111,13 @@ class CommitConfig:
     map_model: str = ""
     fast_model: str = ""
     legacy_model: str | None = None
+    rebase_worker_model: str = ""
+    rebase_oracle_model: str = ""
+    rebase_parallelism: int = 6
+    rebase_judge_min_files: int = 0
+    rebase_drivers: RebaseDrivers = field(default_factory=RebaseDrivers)
+    rebase_checks: list[RebaseCheck] = field(default_factory=list)
+    rebase_publisher: list[str] = field(default_factory=list)
     excluded_files: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDED_FILES))
     low_priority_extensions: list[str] = field(default_factory=lambda: list(DEFAULT_LOW_PRIORITY_EXTENSIONS))
     max_detail_tokens: int = 200
@@ -154,19 +174,20 @@ class CommitConfig:
     # Generated changelog entries judged to restate an existing Unreleased entry with at
     # least this probability are dropped.
     changelog_duplicate_threshold: float = 0.6
+    _secrets_resolved: bool = field(default=False, init=False, repr=False, compare=False)
 
     @classmethod
-    def load(cls, path: str | os.PathLike[str] | None = None) -> Self:
+    def load(cls, path: str | os.PathLike[str] | None = None, *, resolve_secrets: bool = True) -> Self:
         """Load configuration from the default path or ``LLM_GIT_CONFIG``."""
         config_path = _selected_config_path(path)
         if config_path is not None and config_path.exists():
-            return cls.from_file(config_path)
+            return cls.from_file(config_path, resolve_secrets=resolve_secrets)
         config = cls()
-        config._finalize()
+        config._finalize(resolve_secrets=resolve_secrets)
         return config
 
     @classmethod
-    def from_file(cls, path: str | os.PathLike[str]) -> Self:
+    def from_file(cls, path: str | os.PathLike[str], *, resolve_secrets: bool = True) -> Self:
         """Load configuration from a TOML file, then apply environment overrides."""
         config_path = Path(path).expanduser()
         try:
@@ -178,7 +199,7 @@ class CommitConfig:
         except tomllib.TOMLDecodeError as exc:
             raise ConfigError(f"Failed to parse config {config_path}: {exc}") from exc
         config = cls.from_mapping(data)
-        config._finalize()
+        config._finalize(resolve_secrets=resolve_secrets)
         return config
 
     @classmethod
@@ -210,6 +231,14 @@ class CommitConfig:
         return self.fast_model or self.summary_model
 
     @property
+    def effective_rebase_worker_model(self) -> str:
+        return self.rebase_worker_model or self.effective_fast_model
+
+    @property
+    def effective_rebase_oracle_model(self) -> str:
+        return self.rebase_oracle_model or self.analysis_model
+
+    @property
     def resolved_api_mode(self) -> ResolvedApiMode:
         """Return the concrete API protocol selected for this configuration."""
         return ResolvedApiMode.from_api_mode(self.api_mode, self.api_base_url)
@@ -218,14 +247,22 @@ class CommitConfig:
         """Return the concrete API protocol; ``model_name`` is accepted for compatibility."""
         return self.resolved_api_mode
 
-    def _finalize(self) -> None:
+    def _finalize(self, *, resolve_secrets: bool) -> None:
         _apply_env_overrides(self)
         self._normalize_models()
+        if resolve_secrets:
+            self.resolve_secrets()
+        self._apply_prompts_dir()
+
+    def resolve_secrets(self) -> None:
+        """Resolve configured key helpers once, when credentials are needed."""
+        if self._secrets_resolved:
+            return
         if self.api_key is not None:
             self.api_key = _resolve_config_value(self.api_key)
         if self.judgment_api_key is not None:
             self.judgment_api_key = _resolve_config_value(self.judgment_api_key) or None
-        self._apply_prompts_dir()
+        self._secrets_resolved = True
 
     def _normalize_models(self) -> None:
         if self.legacy_model:
@@ -445,6 +482,77 @@ def _parse_category_config(value: Any) -> CategoryConfig:
     )
 
 
+def _require_int(value: Any, key: str, minimum: int) -> int:
+    if type(value) is not int or value < minimum:
+        raise ConfigError(f"{key} must be an integer >= {minimum}")
+    return value
+
+
+def _require_string(value: Any, key: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ConfigError(f"{key} must be a nonempty string")
+    return value
+
+
+def _require_string_array(value: Any, key: str) -> list[str]:
+    if not isinstance(value, (list, tuple)) or any(not isinstance(part, str) or "\0" in part for part in value):
+        raise ConfigError(f"{key} must be an array of strings")
+    return list(value)
+
+
+def _require_relative_path(value: Any, key: str) -> str:
+    path = Path(_require_string(value, key))
+    if path.anchor or ".." in path.parts:
+        raise ConfigError(f"{key} must be relative to the repository and not contain '..'")
+    return path.as_posix()
+
+
+def _parse_rebase_publisher(value: Any) -> list[str]:
+    argv = _require_string_array(value, "rebase_publisher")
+    if argv:
+        _require_string(argv[0], "rebase_publisher executable")
+        if not Path(argv[0]).is_absolute():
+            raise ConfigError("rebase_publisher must name an absolute trusted executable")
+    return argv
+
+
+def _parse_rebase_checks(value: Any) -> list[RebaseCheck]:
+    if not isinstance(value, (list, tuple)):
+        raise ConfigError("rebase_checks must be an array of tables")
+    checks: list[RebaseCheck] = []
+    names: set[tuple[Path, str]] = set()
+    for item in value:
+        if not isinstance(item, Mapping):
+            raise ConfigError("rebase_checks must be an array of tables")
+        name = _require_string(item.get("name"), "rebase_checks.name")
+        key = f"rebase_checks[{name}]"
+        unknown = item.keys() - {"name", "repo", "paths", "argv", "cwd", "timeout"}
+        if unknown:
+            raise ConfigError(f"{key} contains unknown fields: {', '.join(sorted(unknown))}")
+        repo = Path(_require_string(item.get("repo"), f"{key}.repo")).expanduser()
+        if not repo.is_absolute():
+            raise ConfigError(f"{key}.repo must be an absolute path to the live repository")
+        if (repo, name) in names:
+            raise ConfigError(f"{key} is registered twice for {repo}")
+        names.add((repo, name))
+        paths = _require_string_array(item.get("paths"), f"{key}.paths")
+        if not paths:
+            raise ConfigError(f"{key}.paths must contain at least one path prefix")
+        argv = _require_string_array(item.get("argv"), f"{key}.argv")
+        _require_string(argv[0] if argv else None, f"{key}.argv executable")
+        checks.append(
+            RebaseCheck(
+                repo=repo,
+                name=name,
+                paths=tuple(_require_relative_path(path, f"{key}.paths") for path in paths),
+                argv=tuple(argv),
+                cwd=_require_relative_path(item.get("cwd", "."), f"{key}.cwd"),
+                timeout=_require_int(item.get("timeout", 60), f"{key}.timeout", 1),
+            )
+        )
+    return checks
+
+
 _FIELD_COERCERS = {
     "api_base_url": _to_str,
     "api_key": _to_optional_str,
@@ -464,6 +572,13 @@ _FIELD_COERCERS = {
     "summary_model": _to_str,
     "map_model": _to_str,
     "fast_model": _to_str,
+    "rebase_worker_model": lambda value: _to_optional_str(value) or "",
+    "rebase_oracle_model": lambda value: _to_optional_str(value) or "",
+    "rebase_parallelism": lambda value: _require_int(value, "rebase_parallelism", 1),
+    "rebase_judge_min_files": lambda value: _require_int(value, "rebase_judge_min_files", 0),
+    "rebase_drivers": parse_rebase_drivers,
+    "rebase_checks": _parse_rebase_checks,
+    "rebase_publisher": _parse_rebase_publisher,
     "legacy_model": _to_optional_str,
     "excluded_files": _to_str_list,
     "low_priority_extensions": _to_str_list,
@@ -498,6 +613,7 @@ _FIELD_COERCERS = {
 
 __all__ = [
     "CommitConfig",
+    "RebaseCheck",
     "DEFAULT_API_BASE_URL",
     "DEFAULT_ANALYSIS_MODEL",
     "DEFAULT_SUMMARY_MODEL",

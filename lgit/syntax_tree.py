@@ -139,10 +139,10 @@ def _runs_of(parent: Node, grammar: str) -> list[list[Item]]:
     return runs
 
 
-def parse(text: str | bytes, grammar: str) -> Node | None:
-    """Return the source tree only when the grammar parsed the whole file."""
+def parse(text: str | bytes, grammar: str, *, allow_errors: bool = False) -> Node | None:
+    """Return a complete tree, or a recovery tree when requested for diagnostics."""
     root = _parser(grammar).parse(text.encode() if isinstance(text, str) else text).root_node
-    return None if root.has_error else root
+    return None if root.has_error and not allow_errors else root
 
 
 _PACKED_LANGUAGES = frozenset(get_args(SupportedLanguage))

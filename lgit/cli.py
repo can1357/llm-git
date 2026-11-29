@@ -63,6 +63,7 @@ from .tokens import create_token_counter
 from .validation import check_type_scope_consistency, validate_commit_message, validate_summary_quality
 
 _COMPLETION_SHELLS = ("bash", "zsh", "fish", "powershell", "elvish")
+_COMMANDS = ("rebase", "resolve", "verify-rebase")
 
 
 class _ScopeUnchanged:
@@ -77,6 +78,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lgit",
         description="Generate conventional git commit messages with an LLM.",
+        epilog=(
+            "Commands: rebase WHERE, resolve [PATH ...], verify-rebase OLD_TIP. "
+            "Use 'lgit COMMAND --help' for details, or 'lgit -- WORD ...' for commit-message context."
+        ),
         allow_abbrev=False,
     )
 
@@ -92,7 +97,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     standard.add_argument("--dry-run", action="store_true", help="print the generated message without committing")
     standard.add_argument("--push", "-p", action="store_true", help="push after creating a commit")
-    standard.add_argument("--dir", default=".", help="repository directory")
     standard.add_argument("--model", "-m", help="model override for analysis and summary calls")
 
     footers = parser.add_argument_group("footers and git commit options")
@@ -106,9 +110,7 @@ def build_parser() -> argparse.ArgumentParser:
     footers.add_argument("--amend", action="store_true", help="amend HEAD instead of creating a new commit")
     footers.add_argument("--skip-hooks", "-n", action="store_true", help="pass --no-verify to git commit")
 
-    config = parser.add_argument_group("config and completion")
-    config.add_argument("--config", help="config TOML path override")
-    config.add_argument("--completions", choices=_COMPLETION_SHELLS, help="print a shell-completion script")
+    parser.add_argument("--completions", choices=_COMPLETION_SHELLS, help="print a shell-completion script")
 
     routes = parser.add_argument_group("modes")
     routes.add_argument(
@@ -154,9 +156,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-changelog", action="store_true", help="disable changelog generation for this invocation"
     )
 
-    debug = parser.add_argument_group("debug")
-    debug.add_argument("--debug-output", metavar="DIR", help="write raw LLM/debug artifacts to DIR")
-    debug.add_argument("--trace-output", metavar="FILE", help="write JSONL profile trace to FILE")
+    _add_common_arguments(parser, debug_help="write raw LLM/debug artifacts to DIR")
 
     tests = parser.add_argument_group("test")
     tests.add_argument("--test-update", action="store_true", help="update fixture snapshots")
@@ -170,11 +170,88 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _add_common_arguments(parser: argparse.ArgumentParser, *, debug_help: str, configurable: bool = True) -> None:
+    config = parser.add_argument_group("repository")
+    config.add_argument("--dir", default=".", help="repository directory")
+    if configurable:
+        config.add_argument("--config", help="config TOML path override")
+
+    debug = parser.add_argument_group("debug")
+    debug.add_argument("--debug-output", metavar="DIR", help=debug_help)
+    debug.add_argument("--trace-output", metavar="FILE", help="write JSONL profile trace to FILE")
+
+
+def _command_parser(command: str) -> argparse.ArgumentParser:
+    descriptions = {
+        "rebase": "Prepare and verify a rebase in an isolated checkout.",
+        "resolve": "Resolve selected unmerged paths in the current checkout without advancing Git.",
+        "verify-rebase": "Audit a rewritten commit range without touching the checkout or contacting a model.",
+    }
+    parser = argparse.ArgumentParser(prog=f"lgit {command}", description=descriptions[command], allow_abbrev=False)
+    parser.set_defaults(command=command)
+    if command == "verify-rebase":
+        parser.add_argument("old_tip", metavar="OLD_TIP", help="tip of the branch before the rewrite")
+        parser.add_argument("--new-tip", default="HEAD", metavar="REF", help="rewritten tip (default: HEAD)")
+        parser.add_argument("--old-base", metavar="REF", help="exclusive boundary of the original range")
+        parser.add_argument("--onto", metavar="REF", help="exclusive boundary of the rewritten range")
+        parser.add_argument("--json", dest="json_output", action="store_true", help="emit a machine-readable audit")
+    elif command == "resolve":
+        parser.add_argument(
+            "paths", nargs="*", metavar="PATH", help="literal conflicted path or directory (default: all)"
+        )
+        parser.add_argument(
+            "--dry-run", action="store_true", help="explain the conflicts without staging or calling a model"
+        )
+        parser.add_argument("--context", metavar="INTENT", help="supply intent or answer a pending conflict question")
+        parser.epilog = "Only resolutions are staged. lgit never continues the merge, rebase, cherry-pick, revert, or stash operation."
+    else:
+        parser.add_argument("where", nargs="?", help="destination ref, or upstream cutoff when using --onto")
+        parser.add_argument("--onto", metavar="REF", help="replay the commits after WHERE onto REF")
+        parser.add_argument("--reorder", metavar="PLAN", type=Path, help="read the requested commit order from PLAN")
+        parser.add_argument("--no-merges", action="store_true", help="explicitly flatten local merges")
+        parser.add_argument("--dry-run", action="store_true", help="show the local plan without replaying or fetching")
+        parser.add_argument("--context", metavar="INTENT", help="supply rebase intent or answer a pending decision")
+        recovery = parser.add_mutually_exclusive_group()
+        recovery.add_argument(
+            "--continue", dest="resume", nargs="?", const="", metavar="ID", help="resume a private rebase transaction"
+        )
+        recovery.add_argument("--abort", nargs="?", const="", metavar="ID", help="abort a private rebase transaction")
+        parser.epilog = "Local merges are preserved unless --no-merges is given. A private handoff does not change the live checkout."
+    _add_common_arguments(parser, debug_help="write timing artifacts to DIR", configurable=command != "verify-rebase")
+    return parser
+
+
+def _validate_rebase_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.resume is None and args.abort is None:
+        if args.where is None:
+            parser.error("specify WHERE, --continue [ID], or --abort [ID]")
+        return
+    recovery = "--abort" if args.abort is not None else "--continue"
+    for option, used in (
+        ("WHERE", args.where is not None),
+        ("--onto", args.onto is not None),
+        ("--reorder", args.reorder is not None),
+        ("--no-merges", args.no_merges),
+        ("--dry-run", args.dry_run),
+        ("--context", args.abort is not None and args.context is not None),
+    ):
+        if used:
+            parser.error(f"{recovery} cannot be combined with {option}")
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments."""
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    _validate_arg_conflicts(parser, args)
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] in _COMMANDS:
+        parser = _command_parser(argv[0])
+        args = parser.parse_args(argv[1:])
+        if args.command == "rebase":
+            _validate_rebase_args(parser, args)
+    else:
+        parser = build_parser()
+        args = parser.parse_args(argv)
+        _validate_arg_conflicts(parser, args)
     return args
 
 
@@ -196,7 +273,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 async def run_cli(args: argparse.Namespace) -> int:
     """Run the selected CLI workflow."""
-    if args.completions:
+    if getattr(args, "completions", None):
         print(_completion_script(args.completions), end="")
         return 0
 
@@ -205,10 +282,28 @@ async def run_cli(args: argparse.Namespace) -> int:
     collector = profile.create_timing_collector(profile.timings_enabled(args))
     args._timing_collector = collector
     try:
+        command = getattr(args, "command", None)
+        if command == "verify-rebase":
+            from .verify_rebase import run_verify_rebase
+
+            with profile.section(command, collector):
+                return run_verify_rebase(
+                    Path(args.dir),
+                    args.old_tip,
+                    new_tip=args.new_tip,
+                    onto=args.onto,
+                    old_base=args.old_base,
+                    json_output=args.json_output,
+                )
         with profile.section("load_config", collector):
             config = _load_config(args)
         with profile.section("init_git_command_settings", collector):
             git.init_git_command_settings(config)
+
+        if command in ("rebase", "resolve"):
+            with profile.section(command, collector):
+                return await _run_history_command(args, config)
+
         with profile.section("init_cache", collector):
             cache.LlmCache.init(config)
 
@@ -234,6 +329,35 @@ async def run_cli(args: argparse.Namespace) -> int:
         finally:
             if trace_guard is not None:
                 trace_guard.close()
+
+
+async def _run_history_command(args: argparse.Namespace, config: CommitConfig) -> int:
+    if os.name != "posix":
+        raise LgitError(f"lgit {args.command} requires a POSIX checkout with byte-safe file access and process locking")
+
+    try:
+        if args.command == "resolve":
+            from .resolve import run_resolve
+
+            return await run_resolve(
+                Path(args.dir), config, paths=args.paths, dry_run=args.dry_run, context=args.context or ""
+            )
+        from .rebase import run_rebase
+
+        return await run_rebase(
+            Path(args.dir),
+            config,
+            where=args.where,
+            onto=args.onto,
+            reorder=args.reorder,
+            no_merges=args.no_merges,
+            dry_run=args.dry_run,
+            context=args.context or "",
+            resume=args.resume,
+            abort=args.abort,
+        )
+    finally:
+        _print_llm_spend()
 
 
 async def _run_standard(args: argparse.Namespace, config: CommitConfig) -> int:
@@ -500,7 +624,14 @@ async def _run_test_mode(args: argparse.Namespace, config: CommitConfig) -> int:
 
 
 def _load_config(args: argparse.Namespace) -> CommitConfig:
+    if getattr(args, "command", None) in ("rebase", "resolve"):
+        return CommitConfig.load(args.config, resolve_secrets=False)
     config = CommitConfig.load(args.config)
+    _apply_commit_options(args, config)
+    return config
+
+
+def _apply_commit_options(args: argparse.Namespace, config: CommitConfig) -> None:
     if args.model:
         resolved_model = resolve_model_name(args.model)
         config.analysis_model = resolved_model
@@ -515,7 +646,6 @@ def _load_config(args: argparse.Namespace) -> CommitConfig:
         config.changelog_enabled = False
     if args.exclude_old_message:
         config.exclude_old_message = True
-    return config
 
 
 def _timing_collector(args: argparse.Namespace) -> profile.TimingCollector | None:
@@ -1234,18 +1364,18 @@ def _validate_arg_conflicts(parser: argparse.ArgumentParser, args: argparse.Name
 
 
 def _completion_script(shell: str) -> str:
-    specs = _completion_specs(build_parser())
-    if shell == "bash":
-        return _bash_completion(specs)
-    if shell == "zsh":
-        return _zsh_completion(specs)
-    if shell == "fish":
-        return _fish_completion(specs)
-    if shell == "powershell":
-        return _powershell_completion(specs)
-    if shell == "elvish":
-        return _elvish_completion(specs)
-    raise ValueError(f"unsupported shell: {shell}")
+    base = _completion_specs(build_parser())
+    routes = {name: _completion_specs(_command_parser(name)) for name in _COMMANDS}
+    render = {
+        "bash": _bash_completion,
+        "zsh": _zsh_completion,
+        "fish": _fish_completion,
+        "powershell": _powershell_completion,
+        "elvish": _elvish_completion,
+    }
+    if shell not in render:
+        raise ValueError(f"unsupported shell: {shell}")
+    return render[shell](base, routes)
 
 
 def _completion_specs(parser: argparse.ArgumentParser) -> list[dict[str, Any]]:
@@ -1260,6 +1390,7 @@ def _completion_specs(parser: argparse.ArgumentParser) -> list[dict[str, Any]]:
                 "help": (action.help or "").rstrip("."),
                 "choices": choices,
                 "takes_value": _action_takes_value(action),
+                "optional_value": action.nargs == "?",
                 "metavar": _completion_metavar(action),
             }
         )
@@ -1288,54 +1419,80 @@ def _completion_metavar(action: argparse.Action) -> str:
     return str(action.dest).replace("_", "-")
 
 
-def _bash_completion(specs: list[dict[str, Any]]) -> str:
-    options = " ".join(option for spec in specs for option in spec["options"])
-    cases = []
-    for spec in specs:
-        choices = spec["choices"]
-        if not choices:
-            continue
-        patterns = "|".join(spec["options"])
-        cases.append(
-            f"        {patterns})\n"
-            f'            COMPREPLY=( $(compgen -W {_sh_single_quote(" ".join(choices))} -- "$cur") )\n'
-            "            return\n"
-            "            ;;"
-        )
-    case_block = "\n".join(cases)
+def _completion_options(specs: list[dict[str, Any]]) -> Iterable[str]:
+    return (option for spec in specs for option in spec["options"])
+
+
+def _bash_completion(specs: list[dict[str, Any]], routes: dict[str, list[dict[str, Any]]]) -> str:
+    options = " ".join(_completion_options(specs))
+    route_cases = "\n".join(
+        f"            {name}) options={_sh_single_quote(' '.join(_completion_options(items)))} ;;"
+        for name, items in routes.items()
+    )
+    cases = "\n".join(
+        f'        {"|".join(spec["options"])}) COMPREPLY=( $(compgen -W {_sh_single_quote(" ".join(spec["choices"]))} -- "$cur") ); return ;;'
+        for spec in specs
+        if spec["choices"]
+    )
     return (
-        "# bash completion for lgit\n"
-        "_lgit() {\n"
-        "    local cur prev\n"
-        "    cur=${COMP_WORDS[COMP_CWORD]}\n"
-        "    prev=${COMP_WORDS[COMP_CWORD-1]}\n"
-        '    case "$prev" in\n'
-        f"{case_block}\n"
-        "    esac\n"
-        "    if [[ $cur == -* ]]; then\n"
-        f'        COMPREPLY=( $(compgen -W {_sh_single_quote(options)} -- "$cur") )\n'
-        "    else\n"
-        "        COMPREPLY=()\n"
+        "# bash completion for lgit\n_lgit() {\n"
+        "    local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]} options='' match\n"
+        "    if [[ $COMP_CWORD -gt 1 ]]; then\n"
+        "        case ${COMP_WORDS[1]} in\n"
+        f"{route_cases}\n"
+        "        esac\n"
         "    fi\n"
-        "}\n"
-        "complete -F _lgit lgit\n"
+        "    if [[ -n $options ]]; then\n"
+        "        if [[ $prev == --reorder || $prev == --config || $prev == --dir || $prev == --debug-output || $prev == --trace-output "
+        "|| ( ${COMP_WORDS[1]} == resolve && $cur != -* ) ]]; then\n"
+        '            COMPREPLY=(); while IFS= read -r match; do COMPREPLY+=("$match"); done < <(compgen -f -- "$cur")\n'
+        '        else\n            COMPREPLY=( $(compgen -W "$options" -- "$cur") )\n        fi\n        return\n    fi\n'
+        f'    case "$prev" in\n{cases}\n    esac\n'
+        f'    if [[ $cur == -* ]]; then COMPREPLY=( $(compgen -W {_sh_single_quote(options)} -- "$cur") )\n'
+        f'    elif [[ $COMP_CWORD -eq 1 ]]; then COMPREPLY=( $(compgen -W {_sh_single_quote(" ".join(routes))} -- "$cur") )\n'
+        "    else COMPREPLY=(); fi\n}\ncomplete -F _lgit lgit\n"
     )
 
 
-def _zsh_completion(specs: list[dict[str, Any]]) -> str:
-    lines = ["#compdef lgit", "", "_lgit() {", "  _arguments -s -S \\"]
-    for spec in specs:
-        lines.append(f"    {_zsh_option_spec(spec)} \\")
-    lines.append("    '*:context:_files'")
-    lines.append("}")
-    lines.append("")
-    # Work whether the file is autoloaded from $fpath (compsys calls `_lgit`) or
-    # sourced directly from a startup file (register the completer via compdef).
-    lines.append('if [ "$funcstack[1]" = "_lgit" ]; then')
-    lines.append('    _lgit "$@"')
-    lines.append("else")
-    lines.append("    compdef _lgit lgit")
-    lines.append("fi")
+def _zsh_completion(specs: list[dict[str, Any]], routes: dict[str, list[dict[str, Any]]]) -> str:
+    lines = [
+        "#compdef lgit",
+        "",
+        "_lgit() {",
+        f"  if (( CURRENT > 2 )) && [[ $words[2] == ({'|'.join(routes)}) ]]; then",
+        "    local sub=$words[2]",
+        '    local -a words=( "${(@)words}" )',
+        "    words[2]=()",
+        "    local -i CURRENT=$(( CURRENT - 1 ))",
+        '    case "$sub" in',
+    ]
+    positionals = {
+        "resolve": "*:conflicted path:_files",
+        "rebase": "1:destination:_files",
+        "verify-rebase": "1:original tip:_files",
+    }
+    for name, items in routes.items():
+        lines.extend([f"      {name})", "        _arguments -s -S \\"])
+        lines.extend(f"          {_zsh_option_spec(spec)} \\" for spec in items)
+        lines.extend([f"          '{positionals[name]}'", "        ;;"])
+    lines.extend(["    esac", "    return", "  fi", "  _arguments -s -S \\"])
+    lines.extend(f"    {_zsh_option_spec(spec)} \\" for spec in specs)
+    lines.extend(
+        [
+            "    '*:context:_lgit_context'",
+            "}",
+            "",
+            "_lgit_context() {",
+            "  local -a expl",
+            "  if (( CURRENT == 2 )); then",
+            f"    _wanted commands expl 'lgit command' compadd {' '.join(routes)} && return 0",
+            "  fi",
+            "  _files",
+            "}",
+            "",
+        ]
+    )
+    lines.extend(['if [ "$funcstack[1]" = "_lgit" ]; then', '    _lgit "$@"', "else", "    compdef _lgit lgit", "fi"])
     return "\n".join(lines) + "\n"
 
 
@@ -1353,54 +1510,86 @@ def _zsh_option_body(spec: dict[str, Any]) -> str:
     if spec["choices"]:
         values = " ".join(_zsh_escape(choice) for choice in spec["choices"])
         return f"[{desc}]:{spec['metavar']}:({values})"
+    if spec["optional_value"]:
+        return f"[{desc}]::{spec['metavar']}:"
     if spec["takes_value"]:
         return f"[{desc}]:{spec['metavar']}:_files"
     return f"[{desc}]"
 
 
-def _fish_completion(specs: list[dict[str, Any]]) -> str:
-    lines = ["# fish completion for lgit", "complete -c lgit -f"]
-    for spec in specs:
-        parts = ["complete", "-c", "lgit"]
-        short = next(
-            (option[1:] for option in spec["options"] if option.startswith("-") and not option.startswith("--")), None
-        )
-        long = next((option[2:] for option in spec["options"] if option.startswith("--")), None)
-        if short is not None:
-            parts.extend(("-s", short))
-        if long is not None:
-            parts.extend(("-l", long))
-        if spec["choices"]:
-            parts.extend(("-xa", " ".join(spec["choices"])))
-        elif spec["takes_value"]:
-            parts.append("-r")
-        if spec["help"]:
-            parts.extend(("-d", spec["help"]))
-        lines.append(" ".join(_fish_quote(part) for part in parts))
+def _fish_completion(specs: list[dict[str, Any]], routes: dict[str, list[dict[str, Any]]]) -> str:
+    names = " ".join(routes)
+    lines = [
+        "# fish completion for lgit",
+        "function __lgit_command",
+        "    set -l tokens (commandline -opc)",
+        '    test (count $tokens) -gt 1; and contains -- "$tokens[2]" $argv',
+        "end",
+        "complete -c lgit -f",
+        f"complete -c lgit -n 'test (count (commandline -opc)) -eq 1' -a '{names}'",
+        "complete -c lgit -n '__lgit_command resolve' -F",
+    ]
+    for name, route_specs in (("", specs), *routes.items()):
+        condition = f"__lgit_command {name}" if name else f"not __lgit_command {names}"
+        for spec in route_specs:
+            parts = ["complete", "-c", "lgit", "-n", condition]
+            short = next(
+                (option[1:] for option in spec["options"] if option.startswith("-") and not option.startswith("--")),
+                None,
+            )
+            long = next((option[2:] for option in spec["options"] if option.startswith("--")), None)
+            if short is not None:
+                parts.extend(("-s", short))
+            if long is not None:
+                parts.extend(("-l", long))
+            if spec["choices"]:
+                parts.extend(("-xa", " ".join(spec["choices"])))
+            elif spec["takes_value"] and not spec["optional_value"]:
+                parts.append("-r")
+                if long in {"reorder", "config", "dir", "debug-output", "trace-output"}:
+                    parts.append("-F")
+            if spec["help"]:
+                parts.extend(("-d", spec["help"]))
+            lines.append(" ".join(_fish_quote(part) for part in parts))
     return "\n".join(lines) + "\n"
 
 
-def _powershell_completion(specs: list[dict[str, Any]]) -> str:
-    options = [option for spec in specs for option in spec["options"]]
+def _powershell_completion(specs: list[dict[str, Any]], routes: dict[str, list[dict[str, Any]]]) -> str:
     value_entries: list[str] = []
     for spec in specs:
         if spec["choices"]:
             values = ", ".join(_ps_single_quote(choice) for choice in spec["choices"])
             for option in spec["options"]:
-                value_entries.append(f"    {_ps_single_quote(option)} = @({values})")
-    option_array = ", ".join(_ps_single_quote(option) for option in options)
+                value_entries.append(f"        {_ps_single_quote(option)} = @({values})")
+    option_array = ", ".join(map(_ps_single_quote, _completion_options(specs)))
+    route_map = "\n".join(
+        f"        {_ps_single_quote(name)} = @({', '.join(map(_ps_single_quote, _completion_options(items)))})"
+        for name, items in routes.items()
+    )
+    commands = ", ".join(map(_ps_single_quote, routes))
     value_map = "\n".join(value_entries)
     return (
         "# PowerShell completion for lgit\n"
         "Register-ArgumentCompleter -Native -CommandName lgit -ScriptBlock {\n"
         "    param($wordToComplete, $commandAst, $cursorPosition)\n"
-        f"    $options = @({option_array})\n"
+        "    $start = $cursorPosition - $wordToComplete.Length\n"
+        "    $before = @($commandAst.CommandElements | Where-Object { $_.Extent.EndOffset -le $start } |\n"
+        "        ForEach-Object { if ($_ -is [System.Management.Automation.Language.StringConstantExpressionAst])"
+        " { $_.Value } else { $_.Extent.Text } })\n"
         "    $valueMap = @{\n"
         f"{value_map}\n"
         "    }\n"
-        "    $tokens = $commandAst.CommandElements | ForEach-Object { $_.ToString() }\n"
-        "    $previous = if ($tokens.Count -gt 1) { $tokens[$tokens.Count - 2] } else { '' }\n"
-        "    $candidates = if ($valueMap.ContainsKey($previous)) { $valueMap[$previous] } else { $options }\n"
+        f"    $routeMap = @{{\n{route_map}\n    }}\n"
+        "    if ($before.Count -gt 1 -and $routeMap.ContainsKey($before[1])) {\n"
+        "        $candidates = $routeMap[$before[1]]\n"
+        "    } elseif ($before.Count -gt 1 -and $valueMap.ContainsKey($before[-1])) {\n"
+        "        $candidates = $valueMap[$before[-1]]\n"
+        "    } else {\n"
+        "        $candidates = @(\n"
+        f"            if ($before.Count -le 1) {{ {commands} }}\n"
+        f"            {option_array}\n"
+        "        )\n"
+        "    }\n"
         "    $candidates |\n"
         '        Where-Object { $_ -like "$wordToComplete*" } |\n'
         "        ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }\n"
@@ -1408,16 +1597,23 @@ def _powershell_completion(specs: list[dict[str, Any]]) -> str:
     )
 
 
-def _elvish_completion(specs: list[dict[str, Any]]) -> str:
-    options = " ".join(option for spec in specs for option in spec["options"])
-    mode_choices = next((" ".join(spec["choices"]) for spec in specs if "--mode" in spec["options"]), "")
+def _elvish_completion(specs: list[dict[str, Any]], routes: dict[str, list[dict[str, Any]]]) -> str:
+    options = " ".join(_completion_options(specs))
+    cases = "".join(
+        f" elseif (eq $words[1] '{name}') {{ put {' '.join(_completion_options(items))} }}"
+        for name, items in routes.items()
+    )
+    choices = "".join(
+        f" elseif (eq $words[-2] {option}) {{ put {' '.join(spec['choices'])} }}"
+        for spec in specs
+        if spec["choices"]
+        for option in spec["options"]
+    )
     return (
         "# elvish completion for lgit\n"
         "set edit:completion:arg-completer[lgit] = {|@words|\n"
-        "    var previous = ''\n"
-        "    if (> (count $words) 1) { set previous = $words[-2] }\n"
-        f"    if (== $previous '--mode') {{ put {mode_choices} }} else {{ put {options} }}\n"
-        "}\n"
+        f"    if (<= (count $words) 2) {{ put {' '.join(routes)} {options} }}"
+        f"{cases}{choices} else {{ put {options} }}\n}}\n"
     )
 
 
