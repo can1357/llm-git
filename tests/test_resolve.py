@@ -132,6 +132,17 @@ def test_crlf_worktree_gets_rendered_bytes_while_resolution_stages_canonical_lf(
     assert _git(repo, "rev-parse", "HEAD").stdout == head
 
 
+def test_diff_driver_and_unset_encoding_do_not_block_resolution(repo, monkeypatch):
+    (repo / ".gitattributes").write_bytes(b"note.txt diff=python -working-tree-encoding\n")
+    _git(repo, "add", ".gitattributes")
+    _git(repo, "commit", "-qm", "diff driver")
+    head, _ = _stop(repo, "merge")
+    monkeypatch.setattr(resolve, "worker_resolutions", _solve)
+    assert asyncio.run(resolve.run_resolve(repo, CommitConfig())) == 0
+    assert _git(repo, "show", ":note.txt").stdout == b"kept both decisions\n"
+    assert _git(repo, "rev-parse", "HEAD").stdout == head
+
+
 def test_accepts_non_utf8_filename_literally(repo, monkeypatch):
     name = os.fsdecode(b"note-\xff.txt")
     try:

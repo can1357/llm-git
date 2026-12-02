@@ -178,13 +178,12 @@ def _safe_attrs(policy: PathAttrs | None, core: tuple[bytes, bytes]) -> bool:
     return (
         core[1] in {b"", b"native", b"lf", b"crlf"}
         and policy.filter in _INERT
-        and policy.encoding == b"unspecified"
+        and policy.encoding in _INERT
         and policy.ident in _INERT
         and policy.eol in (_INERT | {b"lf", b"crlf"})
         and policy.text in (_INERT | {b"auto", b"input", b"set"})
         and policy.crlf in (_INERT | {b"input", b"set"})
         and policy.merge in {b"unspecified", b"set", b"text", b"unset"}
-        and policy.diff in {b"unspecified", b"set", b"unset"}
         and policy.binary in {b"unspecified", b"set", b"unset"}
     )
 
