@@ -199,7 +199,11 @@ class ConflictReceipt:
         write_json(stop.state_dir / "stop.json", asdict(self))
 
     def finish(self, stop: Stop) -> None:
-        """Attest resolved blobs (including scoped user resolutions) for checkpoint verification."""
+        """Attest resolved blobs (including scoped user resolutions) for checkpoint verification.
+
+        The receipt stays until its consumer records the resolved index as used, so a
+        continuation that fails first is validated again on the next resume.
+        """
         if stop.conflicts:
             raise LgitError("cannot finish a conflict receipt with unmerged entries")
         self.check_scope(stop)
@@ -241,4 +245,3 @@ class ConflictReceipt:
         directory.mkdir(exist_ok=True)
         name = self.original if self.phase == "replay" else self.phase
         write_json(directory / f"{name}.json", self.applied)
-        (stop.state_dir / "stop.json").unlink()

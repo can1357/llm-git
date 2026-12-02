@@ -1562,19 +1562,27 @@ def _relocate_untracked(
     state_dir: Path,
     expected: dict[str, Any],
     staged: str,
-    tracked: str,
+    tracked: Entries,
+    *,
+    fold: bool,
 ) -> Entries:
     untracked = _paths(expected["untracked"])
     if not untracked:
         return untracked
-    staged_paths = tree_entries(work, staged).keys()
-    exact = set(tree_entries(work, tracked))
+
+    def spelling(path: bytes) -> bytes:
+        # A case-folding checkout stores every spelling of a path at one location.
+        return os.fsencode(unicodedata.normalize("NFC", os.fsdecode(path)).casefold()) if fold else path
+
+    staged_paths = {spelling(path) for path in tree_entries(work, staged)}
+    exact = {spelling(path) for path in tracked}
     occupied = sorted(exact)
-    collisions = {
-        path: entry
-        for path, entry in untracked.items()
-        if path in staged_paths or _untracked_collision(path, occupied, exact)
-    }
+
+    def collides(path: bytes) -> bool:
+        key = spelling(path)
+        return key in staged_paths or _untracked_collision(key, occupied, exact)
+
+    collisions = {path: entry for path, entry in untracked.items() if collides(path)}
     if not collisions:
         return untracked
     preserved = {path: entry for path, entry in untracked.items() if path not in collisions}
@@ -1586,11 +1594,9 @@ def _relocate_untracked(
         write_json(marker, _entries(collisions))
     paths = _recovery_paths(recovery)
     replacements = capture_paths(recovery, paths, expected["layout"]["object_format"])
-    exact.update(preserved)
+    exact.update(map(spelling, preserved))
     occupied = sorted(exact)
-    if Counter(replacements.values()) != Counter(collisions.values()) or any(
-        path in staged_paths or _untracked_collision(path, occupied, exact) for path in replacements
-    ):
+    if Counter(replacements.values()) != Counter(collisions.values()) or any(map(collides, replacements)):
         names = ", ".join(repr(os.fsdecode(p)) for p in collisions)
         raise WorkspaceBlocked(
             f"untracked file collision: {names}. Rename the recovery file(s) within {shlex.quote(str(recovery))} "
@@ -1701,8 +1707,9 @@ def _matches_files(
         return False
     if not strict_untracked:
         return True
-    actual = set(rows(git(checkout, "ls-files", "--others", "-z").stdout))
-    return actual == untracked.keys() | (tracked.keys() - index.keys())
+    # Every expected path was read above. Ignored files a check left are build output, not inventory.
+    actual = rows(git(checkout, "ls-files", "--others", "--exclude-standard", "-z").stdout)
+    return set(actual) <= untracked.keys() | (tracked.keys() - index.keys())
 
 
 def _live_private_index(work: Path) -> Entries:
@@ -1755,7 +1762,7 @@ def overlay(work: Path, state_dir: Path, phase: str, *, resume: bool) -> bool:
             if staged["state"] != "done" or staged["head"] != head:
                 raise LgitError("staged overlay was not completed for this candidate")
             current, base, incoming = staged["result"], anchors["index"], anchors["tracked-worktree"]
-        if _overlay_tree(work) != current or git(work, "ls-files", "--others", "-z").stdout:
+        if _overlay_tree(work) != current or git(work, "ls-files", "--others", "--exclude-standard", "-z").stdout:
             raise WorkspaceBlocked("private checkout changed outside the overlay stop")
         if git(work, "diff", "--quiet", "--no-ext-diff", "--no-textconv", allow=(0, 1)).returncode:
             raise WorkspaceBlocked("private checkout has out-of-scope worktree changes before the overlay")
@@ -1796,7 +1803,7 @@ def overlay(work: Path, state_dir: Path, phase: str, *, resume: bool) -> bool:
             return False
         if (
             git(work, "diff", "--quiet", "--no-ext-diff", "--no-textconv", allow=(0, 1)).returncode
-            or git(work, "ls-files", "--others", "-z").stdout
+            or git(work, "ls-files", "--others", "--exclude-standard", "-z").stdout
         ):
             raise WorkspaceBlocked(
                 "stage the resolved overlay paths and remove any out-of-scope private changes before continuing"
@@ -1835,20 +1842,23 @@ def overlay(work: Path, state_dir: Path, phase: str, *, resume: bool) -> bool:
         progress["state"] = "finalizing"
         write_json(record, progress)
         existing = False
+    # The journaled result consumed any resolved conflict index. Until then a failed
+    # attempt keeps the stop receipt, so the next continue validates the index again.
+    (state_dir / "stop.json").unlink(missing_ok=True)
     if phase == "unstaged":
         prepared_path = state_dir / "prepared.json"
         staged = _read(_phase_path(state_dir, "staged"))["result"]
+        tracked = tree_entries(work, progress["result"])
         if "untracked" not in progress:
-            untracked = _relocate_untracked(work, state_dir, expected, staged, progress["result"])
+            untracked = _relocate_untracked(work, state_dir, expected, staged, tracked, fold=fold)
+            # Recovery files can still be renamed only until this inventory is journaled.
+            _check_case_paths(tracked.keys() | untracked.keys(), fold=fold)
             if existing:
                 _materialize(work, progress["result"], repair=True)
             progress["untracked"] = _entries(untracked)
             write_json(record, progress)
         else:
             untracked = _paths(progress["untracked"])
-        tracked = tree_entries(work, progress["result"])
-        if fold:
-            _check_case_paths(tracked.keys() | untracked.keys(), fold=True)
         raw = _retained_raw(work, snapshot, progress["result"], tracked)
         # Once the tracked result is installed, switching the index without -u
         # preserves the second overlay on disk independently of its stage state.

@@ -369,3 +369,139 @@ def test_pure_reorder_publishes_tree_identical_history_without_touching_ambient_
     assert (repo / "one").read_text() == "unstaged\n"
     assert (repo / "temp").read_text() == "untracked\n"
     assert git(repo, "diff", "--cached", "--name-only") == ""
+
+
+def test_case_folded_untracked_collision_can_be_renamed_and_resumed(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    git(repo, "config", "core.ignorecase", "true")
+    target = _destination(repo, {"README.txt": "upstream\n"})
+    (repo / "local").write_text("local\n")
+    commit(repo, "local")
+    (repo / "readme.txt").write_text("mine\n")
+
+    assert command(repo, target) == 2
+    assert "untracked file collision: 'readme.txt'" in capsys.readouterr().out
+    journal, work = pending(repo)
+    recovery = journal / "untracked-recovery"
+    (recovery / "readme.txt").rename(recovery / "readme-mine.txt")
+    command(repo, "--continue", journal.name)
+    assert "collision" not in capsys.readouterr().out
+    assert (work / "readme-mine.txt").read_text() == "mine\n"
+    assert git(work, "show", "HEAD:README.txt") == "upstream"
+    assert command(repo, "--abort", journal.name) == 0
+
+
+def test_ignored_check_output_does_not_block_dirty_restoration(
+    repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (repo / ".gitignore").write_text("cache/\n")
+    (repo / "gate").write_text("base\n")
+    commit(repo, "base")
+    target = _destination(repo, {"upstream": "keep\n"})
+    (repo / "gate").write_text("local\n")
+    commit(repo, "local")
+    (repo / "gate").write_text("unstaged\n")
+    (repo / "scratch").write_text("untracked\n")
+    conf = tmp_path / "checks.toml"
+    argv = [sys.executable, "-c", "import pathlib; pathlib.Path('cache').mkdir(); pathlib.Path('cache/out').touch()"]
+    conf.write_text(
+        f'[[rebase_checks]]\nrepo={json.dumps(str(repo))}\nname="gate"\npaths=["gate"]\nargv={json.dumps(argv)}\n'
+    )
+
+    command(repo, target, "--config", str(conf))
+    out = capsys.readouterr().out
+    assert "changed outside" not in out and "untracked inventory" not in out
+    journal, work = pending(repo)
+    assert (work / "cache/out").exists()
+    assert (work / "gate").read_text() == "unstaged\n" and (work / "scratch").read_text() == "untracked\n"
+    assert (journal / "prepared.json").exists()
+    assert command(repo, "--abort", journal.name) == 0
+
+
+def test_failed_overlay_consumption_revalidates_the_resolution(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (repo / "notes").write_text("a\nb\nc\n")
+    commit(repo, "base notes")
+    target = _destination(repo, {"notes": "a\nupstream\nc\n"})
+    (repo / "local").write_text("local\n")
+    commit(repo, "local")
+    (repo / "notes").write_text("a\nmine\nc\n")
+
+    async def ask(stop, conflicts, config, *, intent):
+        return [], "decide notes"
+
+    monkeypatch.setattr("lgit.rebase.worker_resolutions", ask)
+    assert command(repo, target) == 2
+    journal, work = pending(repo)
+    (work / "notes").write_text("a\nresolved\nc\n")
+    git(work, "add", "notes")
+    (work / "stray").write_text("out of scope\n")
+    assert command(repo, "--continue", journal.name) == 2
+    assert "out-of-scope private changes" in capsys.readouterr().out
+
+    (work / "stray").unlink()
+    (work / "notes").write_text("a\n<<<<<<< ours\nmine\n=======\nupstream\n>>>>>>> theirs\nc\n")
+    git(work, "add", "notes")
+    assert command(repo, "--continue", journal.name) == 2
+    assert "introduced unresolved conflict markers" in capsys.readouterr().out
+
+    (work / "notes").write_text("a\nresolved\nc\n")
+    git(work, "add", "notes")
+    command(repo, "--continue", journal.name)
+    assert "blocked" not in capsys.readouterr().out
+    assert (work / "notes").read_text() == "a\nresolved\nc\n"
+    assert command(repo, "--abort", journal.name) == 0
+
+
+def test_source_change_during_checkout_creation_leaves_no_transaction(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lgit import rebase
+
+    target = _destination(repo, {"upstream": "incoming\n"})
+    (repo / "local").write_text("local\n")
+    commit(repo, "local")
+    create = rebase.create_workspace
+
+    def moved(root, *args, **kwargs):
+        git(root, "commit", "--allow-empty", "-qm", "concurrent")
+        return create(root, *args, **kwargs)
+
+    monkeypatch.setattr("lgit.rebase.create_workspace", moved)
+    assert command(repo, target) != 0
+    assert not list((repo / ".git/llm-git/rebase").glob("*/transaction.json"))
+
+    monkeypatch.setattr("lgit.rebase.create_workspace", create)
+    assert command(repo, target) == 0
+    assert git(repo, "log", "--format=%s", f"{target}..HEAD").splitlines() == ["concurrent", "local"]
+
+
+def test_abort_after_interrupted_publication_reports_the_published_result(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from lgit import rebase
+
+    target = _destination(repo, {"upstream": "incoming\n"})
+    (repo / "local").write_text("local\n")
+    commit(repo, "local")
+    publish = rebase.publish_workspace
+
+    class Interrupted(BaseException):
+        pass
+
+    def interrupted(*args, **kwargs):
+        publish(*args, **kwargs)
+        raise Interrupted
+
+    monkeypatch.setattr("lgit.rebase.publish_workspace", interrupted)
+    with pytest.raises(Interrupted):
+        command(repo, target)
+    published = git(repo, "rev-parse", "HEAD")
+    assert git(repo, "rev-parse", "HEAD^") == target
+    capsys.readouterr()
+
+    assert command(repo, "--abort") == 0
+    assert "already published" in capsys.readouterr().out
+    assert git(repo, "rev-parse", "HEAD") == published

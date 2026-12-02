@@ -26,6 +26,7 @@ from .rebase_workspace import (
     WorkspaceBlocked,
     check_workspace_replay,
     create_workspace,
+    describe_publication,
     guard_git_environment,
     overlay,
     preflight,
@@ -61,13 +62,18 @@ def _pending(tx: Transaction, work: Path | None, status: str, reason: str) -> in
                 print(f"  unmerged: {os.fsdecode(conflict.path)!r}")
     if tx.verified:
         print(f"verified commit: {tx.verified}")
-    print(f"lgit rebase --continue {tx.directory.name}   |   lgit rebase --abort {tx.directory.name}")
+    if tx.phase == "preparing":
+        print(f"lgit rebase --abort {tx.directory.name}")
+    else:
+        print(f"lgit rebase --continue {tx.directory.name}   |   lgit rebase --abort {tx.directory.name}")
     return 2
 
 
-def _discard(tx: Transaction) -> None:
-    remove_workspace(tx.root, tx.directory)
+def _discard(tx: Transaction) -> bool:
+    """Remove the transaction; return whether its result had already been published."""
+    published = remove_workspace(tx.root, tx.directory)
     shutil.rmtree(tx.directory)
+    return published
 
 
 def _counts(tx: Transaction) -> str:
@@ -226,8 +232,17 @@ async def _replay(tx: Transaction, work: Path, config: CommitConfig, *, start: b
         if event.kind == "not_started":
             event = native.advance(start=True)
     while True:
-        if (tx.directory / "stop.json").exists() and event.kind != "conflict":
-            return "the private sequencer moved away from its pending conflict; cannot adopt unknown resolutions"
+        stop_file = tx.directory / "stop.json"
+        if stop_file.exists() and event.kind not in ("conflict", "blocked"):
+            # A finished receipt stays until Git commits its attested index, which may
+            # happen just before an interruption. Nothing else may move the sequencer.
+            if (
+                event.kind != "checkpoint"
+                or json.loads(stop_file.read_bytes())["original"] != event.original
+                or not (tx.directory / "resolutions" / f"{event.original}.json").exists()
+            ):
+                return "the private sequencer moved away from its pending conflict; cannot adopt unknown resolutions"
+            stop_file.unlink()
         if event.kind == "done":
             return None
         receipt = None
@@ -344,14 +359,18 @@ async def _drive(tx: Transaction, config: CommitConfig, *, fresh: bool) -> int:
         _discard(tx)
         return 0
     except (WorkspaceBlocked, RebasePaused) as exc:
-        if fresh and work is None and tx.phase == "preparing":
+        if fresh and tx.phase == "preparing":
             _discard(tx)
             print(f"blocked before replay: {exc}")
             return 2
         return _pending(tx, work, "blocked", str(exc))
     except (OSError, LgitError) as exc:
-        # Keep the exact failed operation and owned checkout for inspection, even on fatal errors.
-        _pending(tx, work, "failed", str(exc))
+        if fresh and tx.phase == "preparing":
+            # Nothing was replayed; an unusable half-built checkout must not block the next run.
+            _discard(tx)
+        else:
+            # Keep the exact failed operation and owned checkout for inspection, even on fatal errors.
+            _pending(tx, work, "failed", str(exc))
         raise LgitError(str(exc)) from exc
 
 
@@ -394,12 +413,7 @@ async def run_rebase(
                 for path in overlaps[:32]:
                     print(f"  {os.fsdecode(path)!r}")
             if plan.action != "noop":
-                backend = (
-                    "configured atomic workspace backend"
-                    if config.rebase_publisher
-                    else "Git checkout when the live checkout is clean, else private handoff"
-                )
-                print(f"publication: {backend}")
+                print(f"publication: {describe_publication(root, config)}")
             print("plan only; no fetch, replay, publication or model calls")
             return 0
     store = git.get_git_dir(root) / "llm-git" / "rebase"
@@ -409,10 +423,13 @@ async def run_rebase(
             tx = Transaction.load(root, directory)
             if abort is not None:
                 try:
-                    _discard(tx)
+                    published = _discard(tx)
                 except WorkspaceBlocked as exc:
                     return _pending(tx, None, "blocked", str(exc))
-                print(f"removed private rebase {directory.name}; no live history rewound")
+                if published:
+                    print(f"removed private rebase {directory.name}; its result was already published")
+                else:
+                    print(f"removed private rebase {directory.name}; no live history rewound")
                 return 0
             if context:
                 tx.intent = f"{tx.intent}\n{context}".strip()
