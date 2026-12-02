@@ -368,6 +368,9 @@ def _sandbox_argv(
     cmd.extend(("--ro-bind", str(session), str(session)))
     for path in folders:
         cmd.extend(("--bind", str(path), str(path)))
+    # bwrap's new root is a writable tmpfs holding the mount points, so an absolute
+    # write elsewhere would silently land there. Fail it, as sandbox-exec does.
+    cmd.extend(("--remount-ro", "/"))
     return [*cmd, "--chdir", str(cwd), "--", *invocation]
 
 
