@@ -59,14 +59,14 @@ def test_env_key_is_fallback_and_disable_env_wins(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("TYPESAFE_API_KEY", "from-env")
     assert CommitConfig.from_mapping({}).judgment_api_key is None  # from_mapping skips env
     loaded = CommitConfig.from_mapping({})
-    loaded._finalize()
+    loaded._finalize(resolve_secrets=True)
     assert loaded.judgment_api_key == "from-env"
     explicit = CommitConfig.from_mapping({"judgment_api_key": "explicit"})
-    explicit._finalize()
+    explicit._finalize(resolve_secrets=True)
     assert explicit.judgment_api_key == "explicit"
     monkeypatch.setenv("LLM_GIT_JUDGMENT_DISABLED", "1")
     disabled = CommitConfig.from_mapping({})
-    disabled._finalize()
+    disabled._finalize(resolve_secrets=True)
     assert Judge.from_config(disabled) is None
 
 
