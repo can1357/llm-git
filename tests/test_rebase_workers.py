@@ -15,11 +15,12 @@ from typing import Any
 import pytest
 from lgit import api, git
 from lgit.config import CommitConfig
-from lgit.rebase_oracle import Evidence, Ledger, ProtocolError, path_id
+from lgit.rebase_oracle import Evidence, Ledger, ProtocolError, check_rulings, path_id
 from lgit.rebase_producers import RecordCollision, RecordValue
-from lgit.rebase_reorder import collect_reorder_evidence
+from lgit.rebase_regions import checkpoint_regions
+from lgit.rebase_reorder import ReorderEvidence, collect_reorder_evidence
 from lgit.rebase_types import Conflict, Plan, Stage, Stop
-from lgit.rebase_workers import check_rulings, resolve_records, resolve_workers
+from lgit.rebase_workers import EditUnit, TextFilePacket, resolve_records, resolve_workers
 
 
 def _git(root: Path, *args: str, check: bool = True) -> git.GitResult:
@@ -805,6 +806,42 @@ def test_normalized_collision_transmits_only_bound_presence_and_choices(tmp_path
         assert asyncio.run(resolve_records(stop, [collision], config, intent="")) == ({collision.key: "incoming"}, None)
         assert asyncio.run(resolve_records(stop, [collision], config, intent="")) == ({collision.key: "incoming"}, None)
     assert len(provider.requests) == 1
+
+
+def test_record_evidence_protocol_failure_pauses_instead_of_raising(tmp_path: Path) -> None:
+    stop, _ = _fixture(tmp_path)
+    unbound = replace(stop, original="HEAD")
+    collision = RecordCollision(
+        "normalized-key", b"a.txt", ("provider",), RecordValue(False), RecordValue(True, 1), RecordValue(True, 2)
+    )
+
+    choices, reason = asyncio.run(resolve_records(unbound, [collision], CommitConfig(), intent=""))
+
+    assert choices == {} and reason == "Rebase oracle stopped: unbound commit ID"
+
+
+def test_checkpoint_region_selects_migration_evidence_by_its_landed_text() -> None:
+    landed = "let tray = Vec2::new(1, 2);\n"
+    (region,) = checkpoint_regions("binding", landed, "", "", "")
+    assert region.kind == "checkpoint" and region.sides[2] is None
+    row = {"symbol": "Vec2", "kind": "definition"}
+    migration = ReorderEvidence((), (row,), (), frozenset({"Vec2"}), frozenset(), False, ("contract",))
+    packet = TextFilePacket(
+        b"tray.rs",
+        "f1",
+        (None, landed, None),
+        landed.encode(),
+        landed,
+        "oid",
+        "100644",
+        (region,),
+        "binding",
+        migration=migration,
+    )
+
+    wire = packet.wire([("r1", EditUnit(region.id, packet, region))])
+
+    assert wire["upstream_migration"]["dependency_candidates"] == (row,)
 
 
 @pytest.mark.parametrize("delete", [False, True])

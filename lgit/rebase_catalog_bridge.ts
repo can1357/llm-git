@@ -11,8 +11,9 @@ function object(value: unknown): value is ObjectValue {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+// UTF-8 byte order is code-point order, independent of locale and ICU data.
 function ordered<T>(value: Record<string, T>): [string, T][] {
-	return Object.entries(value).sort(([left], [right]) => left.localeCompare(right));
+	return Object.entries(value).sort(([left], [right]) => Buffer.compare(Buffer.from(left), Buffer.from(right)));
 }
 
 if (operation === "decode") {
@@ -25,11 +26,10 @@ if (operation === "decode") {
 	if (!Array.isArray(providers) || new Set(providers).size !== providers.length) {
 		throw new Error("Duplicate or invalid compact provider identity");
 	}
-	const rows = Object.fromEntries(providers.map(provider => {
+	const rows = Object.fromEntries(providers.map((provider: unknown) => {
+		if (typeof provider !== "string") throw new Error(`Invalid compact provider ${String(provider)}`);
 		const models: unknown = codec.getCatalogProvider(catalog, provider);
-		if (typeof provider !== "string" || !object(models)) {
-			throw new Error(`Invalid compact provider ${provider}`);
-		}
+		if (!object(models)) throw new Error(`Invalid compact provider ${provider}`);
 		return [provider, models];
 	}));
 	await Bun.write(Bun.stdout, JSON.stringify(rows));

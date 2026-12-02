@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 from lgit.git import get_head_hash, hash_blob
 from lgit.rebase_drivers import merge_changelog, structural_resolution
-from lgit.rebase_types import Conflict, Plan, Resolution, Stage, Stop
+from lgit.rebase_types import Conflict, LiveOperation, Plan, Resolution, Stage, Stop
 
 _CHANGELOG = b"CHANGELOG.md"
 _UNRELEASED = b"# Changelog\n\n## [Unreleased]\n\n"
@@ -303,6 +303,26 @@ def test_lf_attr_accepts_exact_format_projection_but_not_converted_or_ambiguous_
 
     rules.write_text("*.json text=auto\n")
     assert _resolve(repo, b"data.json", b, c, n) is None
+
+
+def test_live_operation_commits_must_share_the_structural_attribute_policy(repo, run_git) -> None:
+    (repo / ".gitattributes").write_text("data.json merge=custom\n")
+    run_git(repo, "add", ".gitattributes")
+    run_git(repo, "commit", "-m", "historical custom merge policy")
+    historical = get_head_hash(repo)
+    run_git(repo, "rm", "-q", ".gitattributes")
+    run_git(repo, "commit", "-m", "policy retired")
+    head = get_head_hash(repo)
+    b, c, n = b'{"limit":1}\n', b'{"limit": 1}\n', b'{"limit":2}\n'
+    conflict = Conflict(b"data.json", *(Stage("100644", hash_blob(data, repo)) for data in (b, c, n)))
+    plan = Plan(head, head, head, (), (), (), True, False, "replay")
+
+    def resolve(incoming: str) -> Resolution | None:
+        live = LiveOperation("merge", head, "refs/heads/main", (incoming,), (head,), None, "pins")
+        return structural_resolution(Stop(repo, repo.parent, plan, "live", None, (conflict,), live), conflict)
+
+    assert resolve(head) is not None
+    assert resolve(historical) is None
 
 
 def test_structural_drivers_respect_mode_custom_merge_and_format_disable(repo, run_git) -> None:

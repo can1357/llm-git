@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import time
 from dataclasses import dataclass, replace
 
 import pytest
-from lgit import rebase_verify, rebase_workers
+from lgit import rebase_oracle, rebase_verify
 from lgit.config import CommitConfig, RebaseCheck
 from lgit.errors import GitError
+from lgit.rebase_config import parse_rebase_drivers
 from lgit.rebase_conflicts import unmerged
 from lgit.rebase_objects import ObjectPick
 from lgit.rebase_plan import NativeAction
@@ -217,6 +220,137 @@ def test_refuses_unproven_clean_merge_drift_even_if_conflict_path_was_resolved(r
     assert run_git(repo, "show", "-s", "--format=%P").stdout.split() == [m.before, m.right]
 
 
+def test_merge_audit_restores_second_parent_change_the_replay_dropped(repo, run_git, tmp_path, monkeypatch):
+    base = _commit(repo, run_git, _head(repo, run_git), "shared", {"config": "base\n"})
+    left = _commit(repo, run_git, base, "feature", {"feature": "on\n"})
+    right = _commit(repo, run_git, base, "side", {"side": "on\n"})
+    both = _commit(repo, run_git, left, "both old contributions", {"side": "on\n"})
+    original = _join(repo, run_git, _tree(repo, run_git, both), (left, right))
+    target = _commit(repo, run_git, base, "new base", {"upstream-only": "keep\n"})
+    before = _commit(repo, run_git, target, "replayed feature", {"feature": "on\n"})
+    side = _commit(repo, run_git, target, "rebased side also moved config", {"side": "on\n", "config": "upstream\n"})
+    dropped = _commit(repo, run_git, before, "replay kept the first parent's config", {"side": "on\n"})
+    run_git(repo, "checkout", "--detach", _join(repo, run_git, _tree(repo, run_git, dropped), (before, side)))
+    _native(monkeypatch, old=(left, right), expected=(before, side), kind="merge")
+    plan = _plan(original, base, target, (original,), merges=(original,))
+
+    assert rebase_verify.verify_checkpoint(repo, tmp_path / "state", plan, original, CommitConfig()) is None
+    assert run_git(repo, "show", "HEAD:config").stdout == "upstream\n"
+    assert run_git(repo, "show", "-s", "--format=%P").stdout.split() == [before, side]
+
+
+@pytest.mark.parametrize("driver", ["resolve-only generator", "replay codec"])
+def test_unregenerated_producer_output_is_still_audited(repo, run_git, tmp_path, monkeypatch, driver):
+    base = _head(repo, run_git)
+    original = _commit(repo, run_git, base, "source change", {"member": "on\n"})
+    target = _commit(repo, run_git, base, "upstream", {"unrelated": "keep\n"})
+    _commit(repo, run_git, target, "replay also rewrote an artifact", {"member": "on\n", "model.json": "{}\n"})
+    entry = {"repo": str(repo), "argv": ["/bin/sh"], "sources": ["member"]}
+    tables = (
+        {"generators": [{**entry, "outputs": ["model.json"], "phases": ["resolve"]}]}
+        if driver == "resolve-only generator"
+        else {"codecs": [{**entry, "path": "model.json", "phases": ["replay"]}]}
+    )
+    config = CommitConfig(rebase_drivers=parse_rebase_drivers(tables).for_repo(repo))
+    _native(monkeypatch, old=(base,), expected=(target,))
+    plan = _plan(original, base, target, (original,))
+
+    reason = rebase_verify.verify_checkpoint(repo, tmp_path / "state", plan, original, config, root=repo)
+
+    assert reason and "unaccounted path model.json" in reason
+
+
+def test_two_original_paths_projected_onto_one_replayed_path_need_review(repo, run_git, tmp_path, monkeypatch):
+    base = _commit(repo, run_git, _head(repo, run_git), "before renames", {"a.txt": "alpha\n", "x.txt": "xray\n"})
+    original = _commit(
+        repo, run_git, base, "edit and add", {"a.txt": "alpha 2\n", "b.txt": "alpha\n", "x.txt": "xray 2\n"}
+    )
+    target = _commit(
+        repo, run_git, base, "renames", {"a.txt": None, "b.txt": "alpha\n", "x.txt": None, "y.txt": "xray\n"}
+    )
+    candidate = _commit(repo, run_git, target, "replay", {"b.txt": "alpha 2\n", "y.txt": "xray 2\n"})
+    _native(monkeypatch, old=(base,), expected=(target,))
+    plan = _plan(original, base, target, (original,))
+    disputed: set[bytes] = set()
+
+    reason = rebase_verify.verify_checkpoint(
+        repo, tmp_path / "state", plan, original, CommitConfig(), semantic_paths=disputed
+    )
+
+    assert reason and "Unproven replay result at b.txt" in reason
+    assert disputed == {b"b.txt"} and _head(repo, run_git) == candidate
+
+
+def test_checkpoint_reaudits_siblings_after_repairing_attributes(repo, run_git, tmp_path, monkeypatch):
+    lines = "1\n2\n3\n4\n5\n"
+    base = _commit(repo, run_git, _head(repo, run_git), "base", {".gitattributes": "# none\n", "notes.txt": lines})
+    original = _commit(
+        repo,
+        run_git,
+        base,
+        "opt notes out of text merges",
+        {".gitattributes": "# none\nnotes.txt -merge\n", "notes.txt": lines.replace("1", "one")},
+    )
+    target = _commit(repo, run_git, base, "upstream notes", {"notes.txt": lines.replace("5", "five")})
+    _commit(repo, run_git, target, "replay lost the policy", {"notes.txt": "one\n2\n3\n4\nfive\n"})
+    _native(monkeypatch, old=(base,), expected=(target,))
+    plan = _plan(original, base, target, (original,))
+    disputed: set[bytes] = set()
+
+    reason = rebase_verify.verify_checkpoint(
+        repo, tmp_path / "state", plan, original, CommitConfig(), semantic_paths=disputed
+    )
+
+    assert reason and "Unproven replay result at notes.txt" in reason
+    assert disputed == {b"notes.txt"}
+    assert run_git(repo, "show", "HEAD:.gitattributes").stdout == "# none\nnotes.txt -merge\n"
+
+
+def test_clean_checkpoint_sees_dirty_submodule_despite_ignore_setting(repo, run_git, tmp_path):
+    module = tmp_path / "module"
+    module.mkdir()
+    run_git(module, "init", "-q")
+    (module / "file").write_text("one\n")
+    run_git(module, "add", "file")
+    run_git(module, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "module")
+    run_git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(module), "module")
+    run_git(repo, "config", "-f", ".gitmodules", "submodule.module.ignore", "all")
+    run_git(repo, "add", ".gitmodules")
+    run_git(repo, "commit", "-qm", "add submodule")
+    head = _head(repo, run_git)
+    assert rebase_verify._checkpoint_clean(repo, head)
+
+    (repo / "module" / "file").write_text("dirtied by a check\n")
+
+    assert not rebase_verify._checkpoint_clean(repo, head)
+
+
+def test_check_does_not_leave_background_children_running(repo, run_git, tmp_path):
+    marker = tmp_path / "child"
+    spawn = (
+        "import subprocess, sys; from pathlib import Path;"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']);"
+        "Path(sys.argv[1]).write_text(str(child.pid))"
+    )
+    check = RebaseCheck(repo, "spawner", (".",), (sys.executable, "-c", spawn, str(marker)))
+    head = _head(repo, run_git)
+
+    result = rebase_verify._run_check(repo, tmp_path, check, head, _tree(repo, run_git, head), lambda: True)
+
+    assert result["outcome"] == "passed"
+    pid = int(marker.read_text())
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.02)
+    else:
+        os.kill(pid, 9)
+        pytest.fail("the check's background child outlived the check")
+
+
 def test_targeted_check_attests_only_its_exact_commit_and_records_real_failure(repo, run_git, tmp_path, monkeypatch):
     base = _head(repo, run_git)
     original = _commit(
@@ -286,7 +420,7 @@ def test_later_native_clean_checkpoint_cannot_bypass_active_watcher(repo, run_gi
         data = run_git(work, "show", f"{candidate}:app.py").stdout
         return ["app.py regained the forbidden plain binding"] if "'plain'" in data else []
 
-    monkeypatch.setattr(rebase_workers, "check_rulings", watch)
+    monkeypatch.setattr(rebase_oracle, "check_rulings", watch)
     run_git(repo, "checkout", "--detach", first)
     _native(monkeypatch, old=(base,), expected=(base,))
     assert rebase_verify.verify_checkpoint(repo, state, plan, first, CommitConfig()) is None
@@ -475,7 +609,7 @@ def test_pure_reorder_assigns_only_ruled_exact_residue_to_migration_owner(repo, 
     reason = rebase_verify.verify_checkpoint(repo, state, plan, migration, CommitConfig())
     assert reason and "Unproven replay result at tray" in reason
     assert _head(repo, run_git) == candidate
-    monkeypatch.setattr(rebase_workers, "reorder_paths", lambda _state, old: {b"tray"} if old == migration else set())
+    monkeypatch.setattr(rebase_oracle, "reorder_paths", lambda _state, old: {b"tray"} if old == migration else set())
 
     assert rebase_verify.verify_checkpoint(repo, state, plan, migration, CommitConfig()) is None
 

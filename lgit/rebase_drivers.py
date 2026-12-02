@@ -1299,6 +1299,10 @@ def structural_resolution(stop: Stop, conflict: Conflict) -> Resolution | None:
         if proved is None:
             return None
         origins = {stop.head, stop.plan.cut, stop.plan.source, stop.plan.target}
+        if stop.live is not None:
+            origins.update((*stop.live.bases, *stop.live.incoming))
+            if stop.live.source is not None:
+                origins.add(stop.live.source)
         if stop.original is not None:
             origins.add(stop.original)
             if stop.phase == "replay" and stop.original != stop.head:

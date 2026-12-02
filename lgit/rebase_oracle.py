@@ -1665,8 +1665,6 @@ async def adjudicate(
         "evidence_delta": lookup_facts,
         "questions": questions,
     }
-    if questions:
-        entry["tentative_rules"] = list(rules.values())
     try:
         if not questions and accept_rules:
             await accept_rules(entry)

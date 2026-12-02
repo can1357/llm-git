@@ -29,15 +29,12 @@ from .rebase_oracle import (
     adjudicate,
     as_text,
     canonical,
-    check_ruling_index,
-    check_rulings,
     digest,
     display,
     fields,
     object_sizes,
     path_id,
     read_git,
-    reorder_paths,
     safe_path,
     saved_question,
     string,
@@ -92,7 +89,9 @@ class TextFilePacket:
 
     def wire(self, units: Sequence[tuple[str, EditUnit]]) -> dict[str, Any]:
         authored = (
-            [unit.region.sides[2] or "" for _, unit in units if unit.region is not None] if self.migration else None
+            [text for _, unit in units if unit.region is not None for text in _authored(unit.region) if text]
+            if self.migration
+            else None
         )
         return {
             "id": self.fid,
@@ -124,6 +123,18 @@ class TextFilePacket:
 
     def references(self, authored: Sequence[str] | None = None) -> dict[str, Any]:
         return {"upstream_migration": self.migration.wire(authored)} if self.migration else {}
+
+
+def _authored(region: Region) -> tuple[str | None, ...]:
+    """The slices a region's edit writes: a conflict's incoming side, else the landed text.
+
+    A checkpoint region also carries the original authored hunk, absent when its base is ambiguous.
+    """
+    if region.kind == "conflict":
+        return (region.sides[2],)
+    if region.kind == "checkpoint":
+        return region.sides[1], region.sides[2]
+    return (region.sides[1],)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1619,56 +1630,59 @@ async def resolve_records(
         }
         for item in collisions
     }
-    identity = "records-" + digest([stop.fingerprint(), record_facts])
-    ledger = Ledger(stop.state_dir)
-    latest = ledger.latest(identity)
-    if require_current is not None:
-        require_current()
-    if latest and latest["context"] == digest(intent):
-        if latest["questions"]:
-            return {}, saved_question(latest)
-        return {key: side for rule in latest["rules"] for key, side in rule["record_choices"].items()}, None
-    evidence = Evidence.gather(stop, paths)
-    bindings: dict[str, list[RecordCollision]] = defaultdict(list)
-    for item in sorted(collisions, key=lambda c: c.key):
-        bindings[_family_key(stop, "normalized records", [path_id(item.path), item.pointer[:1]])].append(item)
-    families = []
-    for key, group in sorted(bindings.items()):
-        fid = path_id(group[0].path)
-        facts = {item.key: record_facts[item.key] for item in group}
-        # Don't allow the oracle to ask for the opaque encoded catalog; it reasons only over these records.
-        evidence.opaque.add(fid)
-        question = f"Which evidenced normalized values preserve the intended record/provider contract at {group[0].pointer[:1]!r}?"
-        families.append(
-            Family(
-                key,
-                "normalized records",
-                (fid,),
-                (fid,),
-                ({"question": question},),
-                facts,
-                {fid: digest([facts, intent])},
-                tuple(facts),
+    try:
+        identity = "records-" + digest([stop.fingerprint(), record_facts])
+        ledger = Ledger(stop.state_dir)
+        latest = ledger.latest(identity)
+        if require_current is not None:
+            require_current()
+        if latest and latest["context"] == digest(intent):
+            if latest["questions"]:
+                return {}, saved_question(latest)
+            return {key: side for rule in latest["rules"] for key, side in rule["record_choices"].items()}, None
+        evidence = Evidence.gather(stop, paths)
+        bindings: dict[str, list[RecordCollision]] = defaultdict(list)
+        for item in sorted(collisions, key=lambda c: c.key):
+            bindings[_family_key(stop, "normalized records", [path_id(item.path), item.pointer[:1]])].append(item)
+        families = []
+        for key, group in sorted(bindings.items()):
+            fid = path_id(group[0].path)
+            facts = {item.key: record_facts[item.key] for item in group}
+            # Don't allow the oracle to ask for the opaque encoded catalog; it reasons only over these records.
+            evidence.opaque.add(fid)
+            question = f"Which evidenced normalized values preserve the intended record/provider contract at {group[0].pointer[:1]!r}?"
+            families.append(
+                Family(
+                    key,
+                    "normalized records",
+                    (fid,),
+                    (fid,),
+                    ({"question": question},),
+                    facts,
+                    {fid: digest([facts, intent])},
+                    tuple(facts),
+                )
             )
-        )
-    config.resolve_secrets()
-    async with api.oneshot_pool(config, parallelism=1):
-        accepted, reason = await adjudicate(
-            stop,
-            evidence,
-            ledger,
-            identity,
-            families,
-            config,
-            intent=intent,
-            previous=latest if latest and latest["questions"] else None,
-            require_current=require_current,
-        )
-    if require_current is not None:
-        require_current()
-    if reason:
-        return {}, reason
-    return {key: side for rule in accepted for key, side in rule["record_choices"].items()}, None
+        config.resolve_secrets()
+        async with api.oneshot_pool(config, parallelism=1):
+            accepted, reason = await adjudicate(
+                stop,
+                evidence,
+                ledger,
+                identity,
+                families,
+                config,
+                intent=intent,
+                previous=latest if latest and latest["questions"] else None,
+                require_current=require_current,
+            )
+        if require_current is not None:
+            require_current()
+        if reason:
+            return {}, reason
+        return {key: side for rule in accepted for key, side in rule["record_choices"].items()}, None
+    except ProtocolError as exc:
+        return {}, f"Rebase oracle stopped: {exc}"
 
 
-__all__ = ["check_ruling_index", "check_rulings", "reorder_paths", "resolve_records", "resolve_workers"]
+__all__ = ["resolve_records", "resolve_workers"]

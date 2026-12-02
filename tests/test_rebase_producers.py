@@ -189,6 +189,27 @@ def test_driver_writes_never_escape_snapshot(tmp_path: Path, isolated: None, uns
     assert not list(state.glob("gen-*"))
 
 
+def test_tool_inside_live_repository_is_not_separately_approved(tmp_path: Path, isolated: None) -> None:
+    repo, state, plan = _repo(tmp_path, {"input.txt": b"keep", "result.txt": b"old"})
+    tool = tmp_path / "live-tool"
+    tool.write_bytes(b"#!/bin/sh\n")
+    tool.chmod(0o755)
+    output = _conflict(repo, b"result.txt", b"old", b"current", b"incoming")
+    stop = Stop(repo, state, plan, "replay", plan.source, (output,))
+    entry = {
+        "repo": str(tmp_path),
+        "argv": ["/bin/sh", "-c", "printf result > result.txt"],
+        "sources": ["input.txt"],
+        "outputs": ["result.txt"],
+        "allow_repo_code": True,
+        "tools": [str(tool)],
+    }
+
+    edits, reason = resolve_produced(stop, (output,), _config(tmp_path, generators=[entry]))
+
+    assert not edits and reason is not None and "not a separately approved executable" in reason
+
+
 def test_viewer_manifest_proves_the_discarded_bundle(tmp_path: Path, isolated: None) -> None:
     bundle = b"console.log(42)"
     digest = hashlib.sha256(bundle).digest()

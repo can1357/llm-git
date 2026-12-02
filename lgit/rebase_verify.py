@@ -12,7 +12,9 @@ import stat
 import subprocess
 import tempfile
 import tomllib
+from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -96,7 +98,16 @@ def _head(work: Path) -> tuple[str, str, tuple[str, ...]]:
 def _checkpoint_clean(work: Path, candidate: str) -> bool:
     """Check live HEAD, index and untracked working state in one read."""
     status = _git(
-        work, "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "-z", "--untracked-files=all"
+        work,
+        "-c",
+        "core.untrackedCache=false",
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--no-ahead-behind",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
     ).stdout
     if not status.startswith(f"# branch.oid {candidate}\0".encode("ascii")):
         return False
@@ -554,16 +565,19 @@ def _audit_merge(
 ) -> tuple[list[Resolution], str | None]:
     drift = _diff(work, original, candidate)
     changed = (drift.keys() & scope) - approved
-    if not scope - approved:
-        return [], None
     ctx = _merge_context(work, original, action.original_parents, action.expected_parents)
     if ctx is None:
-        if changed or action.original_parents != action.expected_parents:
+        if changed or (scope - approved and action.original_parents != action.expected_parents):
             return [], "Cannot prove the replayed merge against a unique pair of parent merge bases"
         return [], None
     # Matching the old output is insufficient when an input changed: a clean replay can
     # exactly reproduce the old changelog while silently discarding an upstream removal.
-    relevant = sorted(changed | ((ctx.changed_inputs & scope) - approved))
+    changed_inputs = ctx.changed_inputs - approved
+    if not changed_inputs <= scope:
+        # A replay that drops a rebased second parent's change still matches the first
+        # parent there, so neither the old merge's scope nor the replay's delta names it.
+        scope = scope | (_diff(work, action.expected_parents[1], candidate).keys() & changed_inputs)
+    relevant = sorted(changed | (changed_inputs & scope))
     if not relevant:
         return [], None
     unchanged_outputs = _entries(work, original, (path for path in relevant if path not in drift))
@@ -708,6 +722,7 @@ def _audit_pick(
         _rename_projection(work, previous, before) if previous and new_diff.keys() - old_diff.keys() - approved else {}
     )
     projection = {path: renames.get(path, path) for path in old_diff}
+    targets = Counter(projection.values())
     if extra := new_diff.keys() - set(projection.values()) - approved:
         return (
             [],
@@ -721,6 +736,10 @@ def _audit_pick(
     unknown: list[bytes] = []
     pending: list[_PathDelta] = []
     for old_path, path in paths:
+        if targets[path] > 1:
+            # Two original paths project onto one replayed path; separate proofs would compete.
+            unknown.append(path)
+            continue
         base, incoming = old_diff[old_path]
         current, actual = new_diff.get(path, (prior.get(path), prior.get(path)))
         if base != current or incoming != actual:
@@ -758,6 +777,7 @@ def _audit_pick(
         elif not _matches(work, actual, expected, blobs):
             edits.append(_edit(path, expected, "pick-sibling"))
     if unknown:
+        unknown = list(dict.fromkeys(unknown))
         semantic_paths.update(unknown)
         return [], "Unproven replay result at " + ", ".join(map(_name, unknown))
     return edits, None
@@ -836,8 +856,8 @@ def _reorder_edits(
 ) -> tuple[list[Resolution], set[bytes]]:
     if not plan.pure_reorder:
         return [], set()
+    from .rebase_oracle import reorder_paths
     from .rebase_reorder import reorder_roundtrips
-    from .rebase_workers import reorder_paths
 
     # Only the actual owner may restore a crossed change, after an explicit
     # ruling or the proved and attested inverse on its replay parent.
@@ -1049,9 +1069,18 @@ def _run_check(
                 try:
                     result["status"] = process.wait(timeout=check.timeout)
                 except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    result["status"] = process.wait()
-                    return {**result, "outcome": "blocked", "detail": f"timed out after {check.timeout}s"}
+                    pass
+                finally:
+                    # Also stops background children that would otherwise outlive the guard.
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+            if result["status"] is None:
+                return {
+                    **result,
+                    "status": process.returncode,
+                    "outcome": "blocked",
+                    "detail": f"timed out after {check.timeout}s",
+                }
             output.seek(max(0, output.tell() - 32_768))
             tail = output.read()
     except OSError as exc:
@@ -1086,8 +1115,8 @@ def _verify_scope(
     ensure_clean: bool = True,
     policy: Callable[[], None] | None = None,
 ) -> str | None:
+    from .rebase_oracle import check_rulings
     from .rebase_producers import verify_produced
-    from .rebase_workers import check_rulings
 
     checks = _applicable_checks(root, config, changed)
     previous = (_read_json(record_path) if checks else None) or {}
@@ -1535,7 +1564,7 @@ def _verify_checkpoint(
     entries = _entries(work, tree, approved)
     if mismatch := next((path for path, entry in approved.items() if entries.get(path) != entry), None):
         return None, f"The checkpoint does not contain the staged resolution for {_name(mismatch)}"
-    from .rebase_producers import is_produced
+    from .rebase_producers import is_regenerated
 
     reorder, residue = _reorder_edits(work, state_dir, plan, original, candidate, action.before, old, set(approved))
     unknown = semantic_paths if semantic_paths is not None else set()
@@ -1548,8 +1577,8 @@ def _verify_checkpoint(
             + ": last writer in a pure reorder differs from the original endpoint; decide how this commit owns the adaptation",
         )
     audited = approved.keys() | {edit.path for edit in reorder}
-    if config.rebase_drivers.bound_repo is not None:
-        audited.update(path for path in actual if is_produced(config, path))
+    # `_verify_scope` proves these exact bytes by regenerating them at the checkpoint.
+    audited.update(path for path in actual if is_regenerated(config, path))
     if plan.pure_reorder and action.kind == "pick" and old:
         from .rebase_reorder import has_crossed_ancestors, reorder_checkpoint_evidence
 
@@ -1573,11 +1602,15 @@ def _verify_checkpoint(
                     "Earlier replay needs local adaptation to the parent API at "
                     + ", ".join(map(_name, sorted(risks))),
                 )
-    if action.kind == "merge":
-        edits, reason = _audit_merge(work, original, candidate, action, merged_scope | actual.keys(), audited, unknown)
-    else:
-        previous = action.original_parents[0] if action.original_parents else None
-        edits, reason = _audit_pick(work, previous, action.before, candidate, old, actual, audited, unknown)
+    previous = action.original_parents[0] if action.original_parents else None
+
+    def audit(repaired: set[bytes]) -> tuple[list[Resolution], str | None]:
+        if action.kind == "merge":
+            scope = merged_scope | actual.keys() | repaired
+            return _audit_merge(work, original, candidate, action, scope, audited, unknown)
+        return _audit_pick(work, previous, action.before, candidate, old, actual, audited, unknown)
+
+    edits, reason = audit(set())
     if reason:
         return None, reason
     edits.extend(reorder)
@@ -1591,6 +1624,16 @@ def _verify_checkpoint(
         if before_verify is not None and tree != old_tree:
             before_verify(action)
         actual = _diff(work, verifier.metadata[action.before][0], tree)
+        # Recheck the repaired tree: repairing an attribute or package file can invalidate
+        # the evidence used to audit another path in the same action.
+        unsettled, reason = audit({edit.path for edit in edits})
+        if reason:
+            return None, reason
+        if unsettled:
+            unknown.update(edit.path for edit in unsettled)
+            return None, "Scoped repair left unproven replay results at " + ", ".join(
+                _name(edit.path) for edit in sorted(unsettled, key=lambda edit: edit.path)
+            )
     verifier.remember(candidate, tree, parents)
     record_path = state_dir / "checkpoints" / f"{original}.json"
     record = _checkpoint_record(

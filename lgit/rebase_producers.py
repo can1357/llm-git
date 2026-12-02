@@ -138,6 +138,17 @@ def is_produced(config: CommitConfig, path: bytes, phase: str | None = None) -> 
     return any(name in _outputs(command) for command in _commands(config, phase))
 
 
+def is_regenerated(config: CommitConfig, path: bytes) -> bool:
+    """Whether checkpoint verification regenerates the exact bytes of `path` from committed inputs.
+
+    A codec output only has to round-trip, so it is not proof of the replayed content.
+    """
+    name = os.fsdecode(path)
+    return any(
+        isinstance(command, RebaseGenerator) and name in command.outputs for command in _commands(config, "replay")
+    )
+
+
 def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -219,7 +230,12 @@ def _context(stop: Stop, index: _Index, command: DriverCommand) -> _Context:
     sh_variant = (Path("/bin/bash"),) if sys.platform == "darwin" else ()
     tools = tuple(dict.fromkeys((executable, *command.tools, Path("/bin/sh").resolve(), *sh_variant)))
     for path in tools:
-        if not path.is_file() or not os.access(path, os.X_OK) or path.is_relative_to(stop.work.resolve()):
+        if (
+            not path.is_file()
+            or not os.access(path, os.X_OK)
+            or path.is_relative_to(stop.work.resolve())
+            or path.is_relative_to(command.repo)
+        ):
             raise _DriverError(f"tool is not a separately approved executable: {path}")
     sources = {name: entry for name, entry in index.files.items() if _source(command, name)}
     if isinstance(command, RebaseCodec) and command.module is not None and command.module not in sources:
