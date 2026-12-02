@@ -14,6 +14,8 @@ from lgit.errors import LgitError
 from lgit.rebase_config import parse_rebase_drivers
 from lgit.rebase_types import Resolution
 
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="rebase and resolve require a POSIX checkout")
+
 
 def _git(work: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(["git", *args], cwd=work, capture_output=True, check=check)

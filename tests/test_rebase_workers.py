@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 from base64 import b64encode
 from collections.abc import Callable, Iterator
@@ -22,6 +23,8 @@ from lgit.rebase_regions import checkpoint_regions
 from lgit.rebase_reorder import ReorderEvidence, collect_reorder_evidence
 from lgit.rebase_types import Conflict, Plan, Resolution, Stage, Stop
 from lgit.rebase_workers import EditUnit, TextFilePacket, _verify_reply_watchers, resolve_records, resolve_workers
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="rebase and resolve require a POSIX checkout")
 
 
 def _git(root: Path, *args: str, check: bool = True) -> git.GitResult:

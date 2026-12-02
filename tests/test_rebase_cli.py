@@ -90,6 +90,7 @@ def test_rebase_argument_errors(argv: list[str], message: str, capsys: pytest.Ca
     assert message in capsys.readouterr().err
 
 
+@pytest.mark.skipif(os.name != "posix", reason="rebase requires a POSIX checkout")
 def test_rebase_dry_run_does_not_touch_the_checkout_or_load_credentials(
     repo: Path,
     run_git: Callable[..., subprocess.CompletedProcess[str]],
@@ -147,6 +148,7 @@ def test_rebase_dry_run_does_not_touch_the_checkout_or_load_credentials(
     assert json.loads((debug / "timings.json").read_text(encoding="utf-8"))["phases"]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="the fixture uses POSIX executable paths")
 def test_rebase_toml_preserves_repository_bound_argv_and_model_roles(tmp_path: Path) -> None:
     user_config = tmp_path / "config.toml"
     user_config.write_text(

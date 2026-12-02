@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,8 @@ from lgit.rebase_oracle import Ledger, check_ruling_index, check_rulings, path_i
 from lgit.rebase_types import Plan, Stage
 
 from test_rebase_workers import Provider, _content, _git, _oracle
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="rebase and resolve require a POSIX checkout")
 
 _PATH = b"a.txt"
 _FID = path_id(_PATH)

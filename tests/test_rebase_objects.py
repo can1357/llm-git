@@ -1,3 +1,4 @@
+import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -9,6 +10,8 @@ from lgit.rebase_objects import ObjectReplay, verify_commit_metadata
 from lgit.rebase_types import Plan
 from lgit.rebase_workspace import WorkspaceBlocked
 from lgit.rebase_workspace_git import git, one, store_bytes, tree_entries, write_tree
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="rebase and resolve require a POSIX checkout")
 
 _AUTHOR = "O’Neil, Key <auth+pick@example.org> 1680000029 +0545".encode()
 _SIGNATURES = (

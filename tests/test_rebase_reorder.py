@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 from lgit.config import CommitConfig
@@ -11,6 +12,8 @@ from lgit.rebase_plan import NativeAction
 from lgit.rebase_reorder import collect_reorder_evidence, reorder_checkpoint_evidence
 from lgit.rebase_types import Plan, Stop
 from lgit.rebase_verify import CheckpointVerifier
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="rebase and resolve require a POSIX checkout")
 
 # Exact source fragments from the original parent/migration/feature inputs, not
 # a replay result. Keep the surrounding control flow of the affected function.

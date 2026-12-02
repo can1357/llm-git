@@ -16,6 +16,8 @@ from lgit.rebase_objects import ObjectPick
 from lgit.rebase_plan import NativeAction
 from lgit.rebase_types import Plan, Resolution, Stage, Stop, parse_json
 
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="rebase and resolve require a POSIX checkout")
+
 
 def _commit(repo, git, parent, message, changes):
     git(repo, "checkout", "--detach", parent)

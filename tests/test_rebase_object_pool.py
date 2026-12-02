@@ -2,7 +2,10 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
 from lgit.rebase_workspace_git import seed_objects
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="rebase and resolve require a POSIX checkout")
 
 
 def git(root: Path, *args: str, data: bytes | None = None) -> bytes:

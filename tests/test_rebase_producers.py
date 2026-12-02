@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -14,6 +15,10 @@ from lgit.git import run_git_bytes
 from lgit.rebase_config import parse_rebase_drivers
 from lgit.rebase_producers import RecordCollision, RecordValue, is_produced, resolve_produced, verify_produced
 from lgit.rebase_types import Conflict, Plan, Stage, Stop
+
+pytestmark = pytest.mark.skipif(
+    os.name != "posix", reason="offline producers run only under sandbox-exec or bubblewrap"
+)
 
 
 @pytest.fixture

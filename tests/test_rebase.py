@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,8 @@ from lgit.cli import main
 from lgit.rebase_types import Resolution
 from lgit.rebase_workspace import workspace_path
 from lgit.rebase_workspace_git import import_objects
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="rebase and resolve require a POSIX checkout")
 
 
 def git(repo: Path, *args: str) -> str:
