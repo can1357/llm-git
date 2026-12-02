@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import inspect
 import json
 import os
 import platform
@@ -73,7 +72,6 @@ _COMMANDS = {
     "resolve": "Resolve selected unmerged paths in the current checkout without advancing Git.",
     "verify-rebase": "Audit a rewritten commit range without touching the checkout or contacting a model.",
 }
-_HISTORY_COMMANDS = ("rebase", "resolve", "verify-rebase")
 # Options whose value is a filesystem path; shell completions offer files for them.
 _PATH_OPTIONS = ("--reorder", "--config", "--dir", "--debug-output", "--trace-output", "--fixtures-dir", "--report")
 _LLM_DEBUG_HELP = "write raw LLM/debug artifacts to DIR"
@@ -190,10 +188,11 @@ def _command_parser(command: str) -> argparse.ArgumentParser:
             parser.add_argument("--explain", action="store_true", help="show why pending files were skipped")
             _add_commit_arguments(parser)
         case "test":
-            parser.add_argument("--list", action="store_true", help="list fixtures")
-            parser.add_argument("--filter", metavar="PATTERN", help="only run fixtures matching PATTERN")
-            parser.add_argument("--update", action="store_true", help="update fixture snapshots")
-            parser.add_argument("--add", metavar="COMMIT", help="add a fixture from COMMIT")
+            action = parser.add_mutually_exclusive_group()
+            action.add_argument("--list", action="store_true", help="list fixtures")
+            action.add_argument("--update", action="store_true", help="update fixture snapshots")
+            action.add_argument("--add", metavar="COMMIT", help="add a fixture from COMMIT")
+            parser.add_argument("--filter", metavar="PATTERN", help="only run or update fixtures matching PATTERN")
             parser.add_argument("--name", metavar="NAME", help="fixture name for --add")
             parser.add_argument("--fixtures-dir", metavar="DIR", help="fixture directory")
             parser.add_argument("--report", metavar="FILE", help="write an HTML fixture-test report to FILE")
@@ -239,10 +238,9 @@ def _command_parser(command: str) -> argparse.ArgumentParser:
                 "--abort", nargs="?", const="", metavar="ID", help="abort a private rebase transaction"
             )
             parser.epilog = "Local merges are preserved unless --no-merges is given. A private handoff does not change the live checkout."
-    history = command in _HISTORY_COMMANDS
     _add_common_arguments(
         parser,
-        debug_help="write timing artifacts to DIR" if history else _LLM_DEBUG_HELP,
+        debug_help=_LLM_DEBUG_HELP if command == "compose" else "write timing artifacts to DIR",
         configurable=command != "verify-rebase",
     )
     return parser
@@ -290,10 +288,14 @@ def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
             parser.error("--max-commits must be at least 1")
         case "rewrite" if args.parallel < 1:
             parser.error("--parallel must be at least 1")
-        case "rewrite" if args.preview is not None and args.preview < 0:
-            parser.error("--preview must be non-negative")
-        case "test" if args.add and not args.name:
-            parser.error("--name is required with --add")
+        case "rewrite" if args.preview is not None and args.preview < 1:
+            parser.error("--preview must be at least 1")
+        case "test" if bool(args.add) != bool(args.name):
+            parser.error("--add and --name go together")
+        case "test" if args.filter and (args.list or args.add):
+            parser.error("--filter applies only to fixture runs and --update")
+        case "test" if args.report and (args.list or args.add or args.update):
+            parser.error("--report applies only to fixture runs")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -345,8 +347,9 @@ async def run_cli(args: argparse.Namespace) -> int:
             with profile.section(command, collector):
                 return await _run_history_command(args, config)
 
-        with profile.section("init_cache", collector):
-            cache.LlmCache.init(config)
+        if command != "fmt":
+            with profile.section("init_cache", collector):
+                cache.LlmCache.init(config)
 
         if command == "test":
             return await _run_test_mode(args, config)
@@ -365,9 +368,7 @@ async def run_cli(args: argparse.Namespace) -> int:
     finally:
         try:
             if collector.enabled:
-                report = profile.emit_timing_report(args, collector)
-                if args.debug_output:
-                    profile.write_timings_json(Path(args.debug_output) / "timings.json", report)
+                profile.emit_timing_report(args, collector)
         finally:
             if trace_guard is not None:
                 trace_guard.close()
@@ -640,33 +641,27 @@ async def _run_rewrite(args: argparse.Namespace, config: CommitConfig) -> int:
     if result.backup_branch:
         print(f"Backup branch: {result.backup_branch}")
     _print_llm_spend()
-    return 0
+    return 1 if result.error else 0
 
 
 async def _run_test_mode(args: argparse.Namespace, config: CommitConfig) -> int:
+    from .testing import run_test_mode
+
     try:
-        from .testing import run_test_mode as runner
-    except ImportError:
-        from .testing.runner import run_test_mode as runner
-    try:
-        result: Any = runner(args, config)
-        if inspect.isawaitable(result):
-            result = await result
+        await run_test_mode(args, config)
     except RuntimeError as exc:
         print(f"lgit test: {exc}", file=sys.stderr)
         return 1
-    if isinstance(result, int):
-        return result
-    all_passed = getattr(result, "all_passed", None)
-    if callable(all_passed):
-        return 0 if all_passed() else 1
+    finally:
+        _print_llm_spend()
     return 0
 
 
 def _load_config(args: argparse.Namespace) -> CommitConfig:
     if args.command in ("rebase", "resolve"):
         return CommitConfig.load(args.config, resolve_secrets=False)
-    config = CommitConfig.load(args.config)
+    # fmt never calls a model, so it must not run secret commands such as `api_key = "!cmd"`.
+    config = CommitConfig.load(args.config, resolve_secrets=args.command != "fmt")
     _apply_commit_options(args, config)
     return config
 
@@ -1433,10 +1428,10 @@ def _bash_completion(specs: list[dict[str, Any]], routes: dict[str, list[dict[st
         f"{route_cases}\n"
         "        esac\n"
         "    fi\n"
-        "    if [[ -n $options ]]; then\n"
-        f"        if [[ {path_prev} || ( ${{COMP_WORDS[1]}} == resolve && $cur != -* ) ]]; then\n"
-        '            COMPREPLY=(); while IFS= read -r match; do COMPREPLY+=("$match"); done < <(compgen -f -- "$cur")\n'
-        '        else\n            COMPREPLY=( $(compgen -W "$options" -- "$cur") )\n        fi\n        return\n    fi\n'
+        f"    if [[ {path_prev} || ( ${{COMP_WORDS[1]}} == resolve && $cur != -* ) ]]; then\n"
+        '        COMPREPLY=(); while IFS= read -r match; do COMPREPLY+=("$match"); done < <(compgen -f -- "$cur")\n'
+        "        return\n    fi\n"
+        '    if [[ -n $options ]]; then COMPREPLY=( $(compgen -W "$options" -- "$cur") ); return; fi\n'
         f'    case "$prev" in\n{cases}\n    esac\n'
         f'    if [[ $cur == -* ]]; then COMPREPLY=( $(compgen -W {_sh_single_quote(options)} -- "$cur") )\n'
         f'    elif [[ $COMP_CWORD -eq 1 ]]; then COMPREPLY=( $(compgen -W {_sh_single_quote(" ".join(routes))} -- "$cur") )\n'
@@ -1560,6 +1555,7 @@ def _powershell_completion(specs: list[dict[str, Any]], routes: dict[str, list[d
         for name, items in routes.items()
     )
     commands = ", ".join(map(_ps_single_quote, routes))
+    path_options = ", ".join(map(_ps_single_quote, _PATH_OPTIONS))
     value_map = "\n".join(value_entries)
     return (
         "# PowerShell completion for lgit\n"
@@ -1573,6 +1569,11 @@ def _powershell_completion(specs: list[dict[str, Any]], routes: dict[str, list[d
         f"{value_map}\n"
         "    }\n"
         f"    $routeMap = @{{\n{route_map}\n    }}\n"
+        f"    $pathOptions = @({path_options})\n"
+        "    if ($before.Count -gt 1 -and ($pathOptions -contains $before[-1] -or\n"
+        "            ($before[1] -eq 'resolve' -and -not $wordToComplete.StartsWith('-')))) {\n"
+        "        return [System.Management.Automation.CompletionCompleters]::CompleteFilename($wordToComplete)\n"
+        "    }\n"
         "    if ($before.Count -gt 1 -and $routeMap.ContainsKey($before[1])) {\n"
         "        $candidates = $routeMap[$before[1]]\n"
         "    } elseif ($before.Count -gt 1 -and $valueMap.ContainsKey($before[-1])) {\n"
@@ -1593,19 +1594,22 @@ def _powershell_completion(specs: list[dict[str, Any]], routes: dict[str, list[d
 def _elvish_completion(specs: list[dict[str, Any]], routes: dict[str, list[dict[str, Any]]]) -> str:
     options = " ".join(_completion_options(specs))
     cases = "".join(
-        f" elseif (eq $words[1] '{name}') {{ put {' '.join(_completion_options(items))} }}"
+        f" elif (eq $words[1] '{name}') {{ put {' '.join(_completion_options(items))} }}"
         for name, items in routes.items()
     )
     choices = "".join(
-        f" elseif (eq $words[-2] {option}) {{ put {' '.join(spec['choices'])} }}"
+        f" elif (eq $words[-2] {option}) {{ put {' '.join(spec['choices'])} }}"
         for spec in specs
         if spec["choices"]
         for option in spec["options"]
     )
     return (
         "# elvish completion for lgit\n"
+        "use str\n"
         "set edit:completion:arg-completer[lgit] = {|@words|\n"
-        f"    if (<= (count $words) 2) {{ put {' '.join(routes)} {options} }}"
+        f"    if (and (> (count $words) 2) (or (has-value [{' '.join(_PATH_OPTIONS)}] $words[-2]) "
+        "(and (eq $words[1] resolve) (not (str:has-prefix $words[-1] -))))) { edit:complete-filename $words[-1] }"
+        f" elif (<= (count $words) 2) {{ put {' '.join(routes)} {options} }}"
         f"{cases}{choices} else {{ put {options} }}\n}}\n"
     )
 

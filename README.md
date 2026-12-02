@@ -64,7 +64,7 @@ lgit > msg.txt                      # Save raw message to file (auto-detected pi
 lgit --dry-run | git commit -F -    # Generate message and commit with custom git flags
 
 # Modes
-lgit --mode=unstaged                # Preview unstaged changes (no commit)
+lgit --mode=unstaged                # Analyze unstaged changes, then stage all and commit
 lgit --mode=commit --target=HEAD~1  # Analyze a specific commit
 
 # Models

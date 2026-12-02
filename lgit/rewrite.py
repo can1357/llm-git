@@ -78,36 +78,22 @@ class _GeneratedMessages(list[str]):
 async def run_rewrite_mode(args: Any, config: CommitConfig) -> RewriteResult:
     """Regenerate commit messages and optionally rewrite history."""
 
-    repo_dir = os.fspath(getattr(args, "dir", "."))
-    preview = _optional_int(getattr(args, "preview", None))
-    dry_run = bool(getattr(args, "dry_run", False))
+    repo_dir = os.fspath(args.dir)
+    preview: int | None = args.preview
+    dry_run: bool = args.dry_run
 
     if not dry_run and preview is None and not check_working_tree_clean(repo_dir):
         raise ValidationFailure("Working directory not clean. Commit or stash changes first.", field="rewrite")
 
-    hashes = get_commit_list(getattr(args, "start", None), repo_dir)
+    hashes = get_commit_list(args.start, repo_dir)
     if preview is not None:
         hashes = hashes[:preview]
     commits = [get_commit_metadata(commit_hash, repo_dir) for commit_hash in hashes]
 
-    if dry_run and preview is not None:
-        conversions = tuple(
-            RewriteConversion(
-                index=index,
-                commit_hash=commit.hash,
-                old_subject=_subject(commit.message, bool(getattr(args, "hide_old_types", False))),
-                new_subject="",
-                old_message=commit.message,
-                new_message=commit.message,
-            )
-            for index, commit in enumerate(commits, start=1)
-        )
-        return RewriteResult(conversions, applied=False, dry_run=True, preview=preview)
-
     rewrite_config = replace(config, exclude_old_message=True)
-    messages = await generate_messages_parallel(commits, rewrite_config, args, repo_dir)
-    failures = {failure.index: failure.error for failure in getattr(messages, "failures", ())}
-    hide_old_types = bool(getattr(args, "hide_old_types", False))
+    messages = await generate_messages_parallel(commits, rewrite_config, args.parallel, repo_dir)
+    failures = {failure.index: failure.error for failure in messages.failures}
+    hide_old_types: bool = args.hide_old_types
     conversions = tuple(
         RewriteConversion(
             index=index,
@@ -122,7 +108,8 @@ async def run_rewrite_mode(args: Any, config: CommitConfig) -> RewriteResult:
     )
     error = _rewrite_error(len(failures))
 
-    if dry_run or preview is not None or not commits:
+    # Rewriting with only original messages would just churn every commit hash.
+    if dry_run or preview is not None or len(failures) == len(commits):
         return RewriteResult(conversions, applied=False, dry_run=dry_run, preview=preview, error=error)
 
     backup = create_backup_branch(repo_dir)
@@ -133,13 +120,12 @@ async def run_rewrite_mode(args: Any, config: CommitConfig) -> RewriteResult:
 async def generate_messages_parallel(
     commits: Sequence[Any],
     config: CommitConfig,
-    args: Any,
+    parallel: int,
     dir: str | os.PathLike[str] = ".",
-) -> list[str]:
-    """Generate replacement commit messages with bounded concurrency."""
+) -> _GeneratedMessages:
+    """Generate replacement commit messages, at most ``parallel`` at a time; failed ones keep the original."""
 
-    limit = max(1, int(getattr(args, "parallel", 10) or 10))
-    semaphore = asyncio.Semaphore(limit)
+    semaphore = asyncio.Semaphore(parallel)
     results: list[str] = [""] * len(commits)
     failures: list[_RewriteFailure | None] = [None] * len(commits)
 
@@ -230,12 +216,6 @@ def _subject(message: str, hide_type: bool) -> str:
     if not hide_type or ":" not in first:
         return first
     return first.split(":", 1)[1].strip()
-
-
-def _optional_int(value: Any) -> int | None:
-    if value in (None, False):
-        return None
-    return int(value)
 
 
 __all__ = [

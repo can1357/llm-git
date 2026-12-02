@@ -2,11 +2,13 @@
 
 Git commit message generator using AI via LiteLLM (or any OpenAI-compatible API). Generates conventional commit messages with concise summaries (≤72 chars) and structured detail points from git diffs.
 
-**Four operational modes:**
-1. **Standard mode**: Single commit generation from staged/unstaged changes
-2. **Compose mode**: AI-powered splitting of large changesets into multiple atomic commits
-3. **Rewrite mode**: Batch rewriting of git history to conventional format
+**Operational modes:**
+1. **Standard mode** (`lgit`): Single commit generation from staged/unstaged changes
+2. **Compose mode** (`lgit compose`): AI-powered splitting of large changesets into multiple atomic commits
+3. **Rewrite mode** (`lgit rewrite`): Batch rewriting of git history to conventional format
 4. **Format mode** (`lgit fmt`): commits only the formatting-only part of pending changes as `style:`, no LLM
+5. **History commands** (`lgit rebase`, `lgit resolve`, `lgit verify-rebase`): private verified rebases, conflict resolution in the current checkout, and read-only rewrite audits
+6. **Fixture tests** (`lgit test`): golden-file checks of message generation
 
 **Two-phase generation (standard mode):**
 1. Analysis phase: Extract 0-6 detail points from diff using Sonnet/Opus
@@ -27,7 +29,7 @@ uv sync --dev               # install package + dev tools into .venv
 # Standard mode
 uv run lgit                                 # Analyze & commit staged changes
 uv run lgit --dry-run                       # Preview without committing
-uv run lgit --mode=unstaged                 # Analyze unstaged (no commit)
+uv run lgit --mode=unstaged                 # Analyze unstaged changes, then stage all and commit
 uv run lgit --mode=commit --target=HEAD~1   # Analyze specific commit
 uv run lgit --copy                          # Copy message to clipboard
 uv run lgit -m opus                         # Use Opus model
@@ -141,7 +143,6 @@ uv run pytest -k truncate                    # Match by name
    - `_prepare_shared_groups` generates each fixed group's message and applicable changelog updates together, in the existing bounded parallel wave. It does not change group ownership, dependencies, or staging. The plan retains type/scope authority; a valid synthesized summary is reused, otherwise the existing summary repair/rewrite path runs. Relevant prompt overrides or invalid synthesis retain separate generation.
    - `ChangelogWeaver.contexts_for_group` captures the round's seeded chain context; `updates_for_group` routes validated updates to existing changelog paths. `weave_group` reconciles each group's entries against the accumulating chain before writing its commit tree. Cross-group repeats are filtered, unmatched revisions are skipped, and authored entries stay protected. As with the existing concurrent generation, sibling groups do not see each other's newly generated entries. Claimed changelogs stay out of planning; authored staged edits ride the first commit. `--no-changelog` or `changelog_enabled = false` disables the weave.
    - Create commit + capture new HEAD hash
-   - Optionally run tests
 
 **Format Mode** (`lgit/reformat.py`, `lgit fmt`):
 1. `plan_formatting()` reads every pending content-only modification of a regular file: staged-only files from the index, unstaged-only files from the worktree (`hash-object --stdin-paths`, clean filters applied); files with both are skipped and reported. Unknown languages (by suffix), binaries, renames and mode changes are never touched.
@@ -150,7 +151,7 @@ uv run pytest -k truncate                    # Match by name
 
 **Rewrite Mode** (`lgit/rewrite.py`):
 1. `get_commit_list()` - Extract commit hashes via `git rev-list --reverse`
-2. Concurrent API calls (asyncio) to Haiku for message conversion
+2. Concurrent message generation (asyncio, `--parallel` at a time) with the analysis and summary models; history is rewritten only when at least one message was generated
 3. Rebuild history with `git commit-tree`:
    - Preserves trees, authors, dates, parent relationships
    - Updates messages only

@@ -49,6 +49,29 @@ def test_redirected_windows_output_is_utf8(monkeypatch: pytest.MonkeyPatch) -> N
         assert stderr.getvalue().decode() == "› Analyzing changes\n"
 
 
+def test_rewrite_preview_of_zero_commits_is_rejected() -> None:
+    # A zero preview once fell through to a full history rewrite.
+    with pytest.raises(SystemExit):
+        cli.parse_args(["rewrite", "--preview", "0"])
+
+
+def test_rewrite_keeps_history_when_every_generation_fails(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lgit import rewrite
+
+    async def failing(*args: object, **kwargs: object) -> str:
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(rewrite, "generate_for_commit", failing)
+    head = git.get_head_hash(repo)
+    args = cli.parse_args(["rewrite", "--dir", str(repo)])
+
+    assert asyncio.run(cli._run_rewrite(args, CommitConfig())) == 1
+
+    assert git.get_head_hash(repo) == head
+    branches = subprocess.run(["git", "branch", "--format=%(refname)"], cwd=repo, capture_output=True, text=True)
+    assert len(branches.stdout.split()) == 1, "no backup branch was created"
+
+
 def test_cli_definition_builds_and_parses_representative_args() -> None:
     parser = cli.build_parser()
 
