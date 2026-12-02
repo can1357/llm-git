@@ -269,6 +269,26 @@ def test_lfs_transfer_declines_inexact_result(objects: _Repo, monkeypatch: pytes
 
 
 @pytest.mark.usefixtures("ort")
+def test_merge_warning_declines_instead_of_failing(objects: _Repo, monkeypatch: pytest.MonkeyPatch) -> None:
+    base_tree = objects.tree({b"target": b"base\n"})
+    base = objects.commit(base_tree)
+    dest = objects.commit(objects.tree({b"target": b"upstream\n"}, base=base_tree), base)
+    source = objects.commit(objects.tree({b"other": b"incoming\n"}, base=base_tree), base)
+    git_command = rebase_objects._git
+
+    def warned(work: Path, command: str, *args: str, **kwargs: object) -> CompletedProcess[bytes]:
+        result = git_command(work, command, *args, **kwargs)
+        if command == "merge-tree":
+            result.stderr = b"warning: ignoring broken ref refs/heads/stale\n"
+        return result
+
+    monkeypatch.setattr(rebase_objects, "_git", warned)
+    replay = objects.start(objects.plan(dest, source))
+    assert replay is not None
+    assert replay.pick(source, dest) is None
+
+
+@pytest.mark.usefixtures("ort")
 def test_structural_blob_limit_declines_large_conflicts(objects: _Repo) -> None:
     suffix = b"\n## Archived release\n\n" + (b"An old note.\n" * 21_000)
     base = objects.commit(objects.tree({_PATH: _BASE + suffix}))

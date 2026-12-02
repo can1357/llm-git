@@ -7,8 +7,6 @@ from lgit.errors import LgitError
 from lgit.rebase_plan import (
     NativeController,
     NativeReceipt,
-    advance_native,
-    inspect_native,
     native_action,
     native_candidates,
     plan_rebase,
@@ -49,17 +47,17 @@ def isolation(repo: Path, tmp_path: Path) -> tuple[Path, Path]:
 
 
 def drive(work, state, planned):
-    event = advance_native(work, state, planned, start=True)
+    event = NativeController(work, state, planned).advance(start=True)
     names = []
     while event.kind == "checkpoint":
         assert event.original is not None
         action = native_action(work, state, planned, event.original)
         assert action.expected_parents == action.current_parents
         names.append(action.original)
-        assert inspect_native(work, state, planned) == event
-        event = advance_native(work, state, planned, start=False)
+        assert NativeController(work, state, planned).inspect() == event
+        event = NativeController(work, state, planned).advance(start=False)
     assert event.kind == "done", event
-    assert inspect_native(work, state, planned) == event
+    assert NativeController(work, state, planned).inspect() == event
     return names
 
 
@@ -124,6 +122,21 @@ def test_tracking_dry_run_does_not_fetch_or_update_unselected_ref(repo, tmp_path
     assert (repo / ".git" / "FETCH_HEAD").read_bytes() == before_fetch_head
     assert git_run(repo, "show-ref", "--verify", "refs/remotes/up/unselected", check=False).returncode != 0
     assert git(repo, "rev-parse", "HEAD") == source
+
+
+def test_hex_named_branch_resolves_as_tracking_ref_not_object(repo, tmp_path):
+    source = git(repo, "rev-parse", "HEAD")
+    other = tmp_path / "remote"
+    git(repo, "clone", "--quiet", str(repo), str(other))
+    git(other, "config", "user.name", "Test")
+    git(other, "config", "user.email", "test@example.com")
+    git(other, "switch", "-c", "feed")
+    target = commit(other, "new", "new\n")
+    git(repo, "remote", "add", "up", str(other))
+    git(repo, "fetch", "up")
+    planned = plan(repo, "feed", dry_run=True)
+    assert (planned.target, planned.tracking) == (target, ("cached (not fetched): refs/remotes/up/feed",))
+    assert plan(repo, source[:8], dry_run=True).target == source
 
 
 def test_default_merge_replay_keeps_ordered_parents_and_checks_merge(repo, tmp_path):
@@ -195,21 +208,21 @@ def test_conflict_inspection_and_resume_keeps_empty_action(repo, tmp_path):
     git(repo, "switch", "-")
     planned = plan(repo, "upstream")
     work, state = isolation(repo, tmp_path)
-    assert inspect_native(work, state, planned).kind == "not_started"
-    event = advance_native(work, state, planned, start=True)
+    assert NativeController(work, state, planned).inspect().kind == "not_started"
+    event = NativeController(work, state, planned).advance(start=True)
     assert (event.kind, event.original) == ("conflict", first), event
     provenance = native_action(work, state, planned, first)
     assert provenance.original_parents == (base,)
     assert provenance.expected_parents == provenance.current_parents == (upstream,)
-    assert advance_native(work, state, planned, start=False) == event
+    assert NativeController(work, state, planned).advance(start=False) == event
     git(work, "restore", "--source=HEAD", "--staged", "--worktree", "--", "app.py")
-    assert inspect_native(work, state, planned).kind == "conflict"
-    event = advance_native(work, state, planned, start=False)
+    assert NativeController(work, state, planned).inspect().kind == "conflict"
+    event = NativeController(work, state, planned).advance(start=False)
     assert (event.kind, event.original) == ("checkpoint", first), event
     assert native_action(work, state, planned, first).disposition == "became-empty"
-    event = advance_native(work, state, planned, start=False)
+    event = NativeController(work, state, planned).advance(start=False)
     assert (event.kind, event.original) == ("checkpoint", second), event
-    assert advance_native(work, state, planned, start=False).kind == "done"
+    assert NativeController(work, state, planned).advance(start=False).kind == "done"
     assert git(work, "show", "HEAD:app.py") == "conflicting upstream"
     assert set(native_candidates(state)) == {first, second}
 
@@ -237,9 +250,9 @@ def test_merge_conflict_keeps_original_identity_and_actual_other_head(repo, tmp_
 
     planned = plan(repo, "upstream")
     work, state = isolation(repo, tmp_path)
-    event = advance_native(work, state, planned, start=True)
+    event = NativeController(work, state, planned).advance(start=True)
     while event.kind == "checkpoint":
-        event = advance_native(work, state, planned, start=False)
+        event = NativeController(work, state, planned).advance(start=False)
     assert (event.kind, event.original) == ("conflict", merged), event
     parents = native_action(work, state, planned, merged)
     mapped = native_candidates(state)
@@ -247,9 +260,9 @@ def test_merge_conflict_keeps_original_identity_and_actual_other_head(repo, tmp_
     assert parents.current_parents == parents.expected_parents == (mapped[left], mapped[right])
     (work / "app.py").write_text("left and right\n")
     git(work, "add", "--", "app.py")
-    event = advance_native(work, state, planned, start=False)
+    event = NativeController(work, state, planned).advance(start=False)
     assert (event.kind, event.original) == ("checkpoint", merged), event
-    assert advance_native(work, state, planned, start=False).kind == "done"
+    assert NativeController(work, state, planned).advance(start=False).kind == "done"
     assert git(work, "show", "HEAD:app.py") == "left and right"
 
 
@@ -261,7 +274,7 @@ def test_resume_after_commit_before_native_break_does_not_replay_it(repo, tmp_pa
     order.write_text(f"{b}\n{a}\n")
     planned = plan(repo, "upstream", reorder=order)
     work, state = isolation(repo, tmp_path)
-    assert advance_native(work, state, planned, start=True).original == b
+    assert NativeController(work, state, planned).advance(start=True).original == b
     original_candidate = git(work, "rev-parse", "HEAD")
     seq = Path(git(work, "rev-parse", "--absolute-git-dir")) / "rebase-merge"
     done, todo = seq / "done", seq / "git-rebase-todo"
@@ -270,13 +283,13 @@ def test_resume_after_commit_before_native_break_does_not_replay_it(repo, tmp_pa
     done.write_bytes(completed.removesuffix(b"break\n"))
     todo.write_bytes(b"break\n" + todo.read_bytes())
 
-    recovered = inspect_native(work, state, planned)
+    recovered = NativeController(work, state, planned).inspect()
     assert (recovered.kind, recovered.original) == ("checkpoint", b)
-    next_event = advance_native(work, state, planned, start=False)
+    next_event = NativeController(work, state, planned).advance(start=False)
     assert (next_event.kind, next_event.original) == ("checkpoint", a)
     assert git(work, "rev-parse", "HEAD^") == original_candidate
     assert native_candidates(state)[b] == original_candidate
-    assert advance_native(work, state, planned, start=False).kind == "done"
+    assert NativeController(work, state, planned).advance(start=False).kind == "done"
 
 
 def test_modified_remaining_todo_cannot_execute_commands(repo, tmp_path):
@@ -287,10 +300,10 @@ def test_modified_remaining_todo_cannot_execute_commands(repo, tmp_path):
     order.write_text(f"{b}\n{a}\n")
     planned = plan(repo, "upstream", reorder=order)
     work, state = isolation(repo, tmp_path)
-    assert advance_native(work, state, planned, start=True).kind == "checkpoint"
+    assert NativeController(work, state, planned).advance(start=True).kind == "checkpoint"
     todo = Path(git(work, "rev-parse", "--absolute-git-dir")) / "rebase-merge" / "git-rebase-todo"
     todo.write_bytes(b"exec touch INJECTED\n" + todo.read_bytes())
-    event = advance_native(work, state, planned, start=False)
+    event = NativeController(work, state, planned).advance(start=False)
     assert event.kind == "blocked" and "todo differs" in event.detail
     assert not (work / "INJECTED").exists()
 

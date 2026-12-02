@@ -53,7 +53,7 @@ def guard_git_environment() -> None:
     )
     if bad:
         raise LgitError(
-            f"rebase cannot use inherited Git repository/config overrides: {', '.join(bad)}; unset them first"
+            f"lgit cannot use inherited Git repository/config overrides: {', '.join(bad)}; unset them first"
         )
 
 
@@ -188,7 +188,7 @@ def checkout_initial(root: Path, source: str, tip: str, tree: str) -> None:
 
 
 def rows(raw: bytes) -> list[bytes]:
-    return raw.rstrip(b"\0").split(b"\0") if raw else []
+    return raw.removesuffix(b"\0").split(b"\0") if raw else []
 
 
 def index_entries(raw: bytes) -> Entries:
@@ -644,8 +644,10 @@ def write_tree(root: Path, entries: Mapping[bytes, Entry | None], scratch: Path,
         if base is not None:
             git(root, "read-tree", base, index=index)
         if entries:
-            zero = b"0 " + b"0" * len(base or "") + b"\t"
-            data = b"".join(zero + path + b"\0" for path, entry in entries.items() if entry is None)
+            data = b""
+            if base is not None:  # Deletions from an empty index are no-ops.
+                zero = b"0 " + b"0" * len(base) + b"\t"
+                data = b"".join(zero + path + b"\0" for path, entry in entries.items() if entry is None)
             data += b"".join(
                 f"{entry[0]} {entry[1]}\t".encode() + path + b"\0"
                 for path, entry in entries.items()

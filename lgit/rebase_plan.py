@@ -18,9 +18,9 @@ from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 
-from ._rebase_native_editor import _reorder, write_atomic, write_json
+from ._rebase_native_editor import _reorder, write_atomic
 from .errors import GitError, LgitError
-from .rebase_types import Plan
+from .rebase_types import Plan, write_json
 from .rebase_workspace_git import git_env, is_private_checkout
 
 _EDITOR = Path(__file__).with_name("_rebase_native_editor.py")
@@ -196,7 +196,7 @@ class _Refs:
         return _Ref(self.root, name, mappings[0] if mappings else None)
 
     def resolve(self, name: str) -> _Ref:
-        if name in ("HEAD", "@") or _OID.fullmatch(name):
+        if name in ("HEAD", "@"):
             return _Ref(self.root, "HEAD" if name == "@" else name)
         if name.startswith("refs/") and _valid_ref(self.root, name):
             return self.exact(name)
@@ -234,6 +234,9 @@ class _Refs:
             )
             if upstream and remote_ref == f"refs/heads/{name}":
                 matches.add(upstream)
+        if not matches and _OID.fullmatch(name):
+            # Like Git, an abbreviated object name only applies when no ref claims it.
+            return _Ref(self.root, name)
         if len(matches) != 1:
             if matches:
                 raise LgitError(f"Ambiguous rebase ref {name!r}; choose {', '.join(sorted(matches))}")
@@ -1066,14 +1069,6 @@ class NativeController:
                 candidate,
                 commit.tree,
             )
-
-
-def inspect_native(work: Path, state_dir: Path, plan: Plan) -> NativeEvent:
-    return NativeController(work, state_dir, plan).inspect()
-
-
-def advance_native(work: Path, state_dir: Path, plan: Plan, *, start: bool) -> NativeEvent:
-    return NativeController(work, state_dir, plan).advance(start=start)
 
 
 def native_action(work: Path, state_dir: Path, plan: Plan, original: str) -> NativeAction:

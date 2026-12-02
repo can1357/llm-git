@@ -545,10 +545,12 @@ class ObjectReplay:
                 )
                 if merged.returncode == 129 and b"usage: git merge-tree" in merged.stderr:
                     return None
-                if merged.returncode not in (0, 1) or merged.stderr:
+                if merged.returncode not in (0, 1):
                     raise GitError(
                         merged.stderr.decode(errors="replace").strip() or "ort merge failed during object replay"
                     )
+                if merged.stderr:
+                    return None  # Warnings may describe state the replay did not model; native replay decides.
                 parsed = _merge_output(merged.stdout, len(original))
                 if parsed is None:
                     return None

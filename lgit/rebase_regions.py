@@ -18,8 +18,8 @@ _NEIGHBORS = 220
 _SIDE_NAMES = ("base", "current", "incoming")
 INSERTION_ORDERS = ("current_then_incoming", "incoming_then_current")
 _SYMBOL = re.compile(r"[A-Za-z_$][\w$]{3,}")
-_FENCES = re.compile(r"(?m)^(?:<{3,}|>{3,}|\|{3,})(?: [^\r\n]*)?\r?$|^={3,}\r?$")
-_FENCE = re.compile(r"(?:(?P<mark><{3,}|>{3,}|\|{3,})(?: [^\r\n]*)?|(?P<sep>={3,}))\r?\n?\Z")
+_FENCES = re.compile(r"(?m)^(?:<{7,}|>{7,}|\|{7,})(?: [^\r\n]*)?\r?$|^={7,}\r?$")
+_FENCE = re.compile(r"(?:(?P<mark><{7,}|>{7,}|\|{7,})(?: [^\r\n]*)?|(?P<sep>={7,}))\r?\n?\Z")
 
 
 def lf_lines(text: str) -> list[str]:
@@ -257,7 +257,7 @@ def _marker_regions(binding: str, candidate: Lines, trusted: Sequence[str | None
         incoming = candidate.slice(sep + 1, end)
 
         def without_synthetic_lf(text: str | None, side: str | None) -> str | None:
-            if text and text.endswith("\n") and side and side.endswith(text[:-1]):
+            if text and text.endswith("\n") and side and not side.endswith("\n") and side.endswith(text[:-1]):
                 return text[:-1]
             return text
 

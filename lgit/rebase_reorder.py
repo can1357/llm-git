@@ -929,7 +929,7 @@ def _rust_inverses(current: str, base: str, incoming: str) -> list[dict[str, Any
         # Restore the original position in the normalized side. Without this,
         # removing the moved line would also manufacture a second deletion.
         next_lf = post.find(b"\n", use.end_byte)
-        context_start = post.rfind(b"\n", 0, use.start_byte - 1) + 1
+        context_start = post.rfind(b"\n", 0, max(use.start_byte - 1, 0)) + 1
         context_end = post.find(b"\n", next_lf + 1) + 1
         before = post[context_start : use.start_byte]
         after = post[next_lf + 1 : context_end]
