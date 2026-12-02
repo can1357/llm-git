@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 try:
     __version__ = metadata.version("lgit-cli")
 except metadata.PackageNotFoundError:
-    __version__ = "5.6.0"
+    __version__ = "6.0.0"
 
 _CORE_MODEL_EXPORTS = (
     "Mode",
