@@ -145,15 +145,13 @@ def test_native_replay_resolves_additive_release_notes_without_a_model(repo: Pat
     notes.write_text(notes.read_text().replace("- Base", "- Local feature.\n- Base"))
     original = commit(repo, "added local feature")
 
-    assert command(repo, "destination") == 2
-    journal, work = pending(repo)
-    assert git(repo, "rev-parse", "HEAD") == original
-    assert git(work, "rev-parse", "HEAD^") == dest
-    result = git(work, "show", "HEAD:CHANGELOG.md")
+    assert command(repo, "destination") == 0
+    assert git(repo, "rev-parse", "HEAD^") == dest and git(repo, "rev-parse", "HEAD") != original
+    result = notes.read_text()
     for bullet in ("Base feature.", "Upstream feature.", "Local feature."):
         assert result.count(bullet) == 1
-    assert json.loads((journal / "transaction.json").read_bytes())["phase"] == "publishing"
-    assert command(repo, "--abort") == 0
+    assert git(repo, "status", "--porcelain") == ""
+    assert not list((repo / ".git/llm-git/rebase").glob("*/transaction.json"))
 
 
 def test_private_worker_keeps_independent_success_across_pending_resume(repo: Path, monkeypatch) -> None:
@@ -204,6 +202,9 @@ def test_onto_retains_and_distinguishes_an_explicitly_selected_upstream_commit(r
     git(repo, "switch", "-q", branch)
     (repo / "local").write_text("from branch\n")
     old = commit(repo, "local only")
+    # Staged work keeps the result in a handoff, where its checkpoints can be inspected.
+    (repo / "wip").write_text("in progress\n")
+    git(repo, "add", "wip")
 
     assert command(repo, cut, "--onto", "new-base") == 2
     journal, work = pending(repo)
@@ -300,14 +301,15 @@ def test_late_unproved_pick_restarts_native_and_can_resume(repo: Path, monkeypat
     assert git(work, "show", ":2:decision") == "upstream" and git(work, "show", ":3:decision") == "feature"
     (work / "decision").write_text("resolved\n")
     git(work, "add", "decision")
-    assert command(repo, "--continue", journal.name) == 2
-    assert git(work, "log", "--reverse", "--format=%s", f"{target}..HEAD").splitlines() == [
+    assert git(repo, "rev-parse", "HEAD") == last
+    assert command(repo, "--continue", journal.name) == 0
+    assert git(repo, "log", "--reverse", "--format=%s", f"{target}..HEAD").splitlines() == [
         "first",
         "second",
         "incompatible decision",
     ]
-    assert git(work, "show", "HEAD:decision") == "resolved" and git(repo, "rev-parse", "HEAD") == last
-    assert command(repo, "--abort", journal.name) == 0
+    assert git(repo, "show", "HEAD:decision") == "resolved" and (repo / "decision").read_text() == "resolved\n"
+    assert git(repo, "status", "--porcelain") == ""
 
 
 @pytest.mark.parametrize("trusted", [False, True], ids=["manifest", "registered-check"])

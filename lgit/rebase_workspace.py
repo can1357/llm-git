@@ -2021,7 +2021,7 @@ def _receipt(root: Path, ref: str, candidate: str, message: str) -> bool:
     return result.stdout.removesuffix(b"\n") == f"{candidate}\0{message}".encode()
 
 
-def _builtin_publish(
+def _checked_publish(
     root: Path,
     work: Path,
     state_dir: Path,
@@ -2029,10 +2029,26 @@ def _builtin_publish(
     prepared: dict[str, Any],
     journal: dict[str, Any],
 ) -> tuple[str, str]:
+    """Move the branch under Git's ref locks after a final source check.
+
+    A ``builtin`` journal moves history only: no index or file is installed, even transiently,
+    so concurrent file writers commute with it. A ``checkout`` journal also checks the candidate
+    tree out into the live index and files while the locks are held, before the ref commits; a
+    failed commit rolls the files back. That checkout is Git's own, not atomic: an interruption
+    can leave the delta partly written, which publication recovery rolls forward when the index
+    was already installed.
+    """
     expected = snapshot["expected"]
     candidate, ref = prepared["head"], expected["head"]["ref"]
     old = expected["head"]["oid"]
     message = journal["message"]
+    checkout = journal["kind"] == "checkout"
+    done = (
+        f"checked out {candidate} on {ref}"
+        if checkout
+        else f"updated {ref} to {candidate}; index and worktree unchanged"
+    )
+    installed = False
     if candidate == old:
         return "published", f"branch already at verified tip {candidate}; index and files unchanged"
     if not has_commit(root, candidate):
@@ -2086,7 +2102,12 @@ def _builtin_publish(
                     ).exists()
                 except LgitError, OSError:
                     same = locked = False
-                transaction.stdin.write(b"commit\n" if same and locked else b"abort\n")
+                declined = None
+                if same and locked and checkout:
+                    with profile.section("rebase.workspace.live_checkout"):
+                        declined = _checkout_trees(root, journal["from"], journal["to"])
+                    installed = declined is None
+                transaction.stdin.write(b"commit\n" if same and locked and declined is None else b"abort\n")
                 transaction.stdin.flush()
                 response = transaction.stdout.readline()
                 transaction.stdin.close()
@@ -2094,8 +2115,10 @@ def _builtin_publish(
                     return "stale", "source changed before the checked branch update; live workspace not replaced"
                 if not locked:
                     return "handoff", "the ref backend did not lock the expected symbolic HEAD and branch together"
+                if declined is not None:
+                    return "handoff", f"Git declined the live checkout: {declined}"
                 if response == b"commit: ok\n" and transaction.wait() == 0:
-                    return "published", f"updated {ref} to {candidate}; index and worktree unchanged"
+                    return "published", done
         except BrokenPipeError:
             pass
         finally:
@@ -2107,10 +2130,88 @@ def _builtin_publish(
         errors.seek(0)
         error = errors.read().decode(errors="replace").strip()
     if _receipt(root, ref, candidate, message):
-        return "published", f"updated {ref} to {candidate}; index and worktree unchanged"
+        return "published", done
+    if installed:
+        # The ref did not move, so the files must not stay moved either.
+        if failed := _checkout_trees(root, journal["to"], journal["from"]):
+            raise WorkspaceBlocked(
+                f"the branch update failed after the live checkout of {candidate}, and restoring the previous "
+                f"files failed too ({failed}); {ref} still names {old}"
+            )
+        return "handoff", f"checked symbolic Git publication unavailable: {error or 'ref transaction declined'}"
     if not source_unchanged(root, state_dir):
         return "stale", "source changed before the checked branch update; live workspace not replaced"
     return "handoff", f"checked symbolic Git publication unavailable: {error or 'ref transaction declined'}"
+
+
+def _checkout_trees(root: Path, before: str, after: str) -> str | None:
+    """Two-way merge the live index and files from tree ``before`` to ``after``; return Git's refusal, if any.
+
+    Only paths that differ are written. Git refuses to overwrite local modifications and untracked
+    files, but it does overwrite ignored files: callers check those first (``_ambient_collision``).
+    """
+    try:
+        git(root, "read-tree", "-m", "-u", before, after)
+    except GitError as exc:
+        return str(exc)
+    return None
+
+
+def _finish_checkout(root: Path, journal: dict[str, Any]) -> bool:
+    """Commit the ref of a checkout interrupted after Git installed the candidate index and files."""
+    head = git(root, "symbolic-ref", "-q", "HEAD", allow=(0, 1)).stdout.removesuffix(b"\n")
+    if (
+        head != journal["ref"].encode()
+        or git(root, "diff-index", "--cached", "--quiet", journal["to"], "--", allow=(0, 1)).returncode
+    ):
+        return False
+    update = ["update-ref", "--create-reflog", "-m", journal["message"], "HEAD", journal["candidate"], journal["old"]]
+    return git(root, *update, allow=(0, 1, 128)).returncode == 0
+
+
+def _native_checkout_blocker(
+    root: Path,
+    work: Path,
+    snapshot: dict[str, Any],
+    prepared: dict[str, Any],
+    source_tree: str,
+) -> str | None:
+    """Explain why Git cannot check the candidate out into the live checkout itself, or return ``None``.
+
+    Git's two-way checkout writes only the tree delta, so the live checkout must hold no staged,
+    unstaged, or filter-protected changes; untracked files stay where they are. No tracked path
+    may carry a conversion lgit never runs (filter drivers, encodings, ident): writing the index
+    rehashes racily clean entries through their filters, changed or not. Live-only attributes
+    must not change a changed path's checkout policy, and no ignored live file may sit where the
+    candidate adds one.
+    """
+    anchors, expected = snapshot["anchors"], snapshot["expected"]
+    tip = prepared["head_tree"]
+    if (
+        anchors["index"] != source_tree
+        or anchors["tracked-worktree"] != source_tree
+        or expected["raw"]
+        or expected["protected_stamps"]
+    ):
+        return "the live checkout has staged, unstaged, or filter-protected changes"
+    if expected["protected"]:
+        return "the live checkout tracks filter, encoding, or ident paths that Git would convert while checking out"
+    if (
+        prepared["index_tree"] != tip
+        or prepared["worktree_tree"] != tip
+        or prepared["raw"]
+        or prepared["untracked"] != expected["untracked"]
+    ):
+        return "the verified candidate carries changes beyond its commit"
+    delta = _tree_changes(work, source_tree, tip).keys()
+    sides = (read_attrs(root, delta, source=anchors["source"]), read_attrs(work, delta, source=prepared["head"]))
+    if converted := next((path for side in sides for path, attrs in side.items() if attrs.protected()), None):
+        return f"checking out {os.fsdecode(converted)!r} needs a filter, encoding, or ident conversion"
+    if overlap := _ambient_conversion_overlap(root, work, snapshot, prepared):
+        return f"live-only attributes change checkout policy at {os.fsdecode(overlap)!r}"
+    if collision := _ambient_collision(root, work, snapshot, prepared):
+        return f"activation would overwrite ignored live data at {os.fsdecode(collision)!r}"
+    return None
 
 
 def _publisher_result(
@@ -2161,11 +2262,12 @@ def _recover_publication(root: Path, path: Path) -> dict[str, Any] | None:
         return journal
     if journal["kind"] == "external":
         status, detail = _publisher_result(path.parent, journal, "recover")
+    elif _receipt(root, journal["ref"], journal["candidate"], journal["message"]):
+        status, detail = "published", f"recovered checked branch update to {journal['candidate']}"
+    elif journal["kind"] == "checkout" and _finish_checkout(root, journal):
+        status, detail = "published", f"finished the interrupted checkout of {journal['candidate']}"
     else:
-        if _receipt(root, journal["ref"], journal["candidate"], journal["message"]):
-            status, detail = "published", f"recovered checked branch update to {journal['candidate']}"
-        else:
-            status, detail = "not_applied", ""
+        status, detail = "not_applied", ""
     _journal_result(path, journal, status, detail)
     return {**journal, "state": status, "detail": detail}
 
@@ -2214,7 +2316,11 @@ def publish_workspace(
     plan: Plan,
     config: CommitConfig,
 ) -> tuple[str, str]:
-    """Activate with a trusted generation publisher, or CAS the ref alone if sufficient."""
+    """Activate with a trusted generation publisher, or with Git under the branch's ref locks.
+
+    Git moves the ref alone when the candidate keeps the live trees, and otherwise checks the
+    candidate out natively, but only into a clean live checkout (``_native_checkout_blocker``).
+    """
     guard_git_environment()
     root, state_dir = root.resolve(), state_dir.resolve()
     path = state_dir / "publication.json"
@@ -2232,12 +2338,18 @@ def publish_workspace(
     if snapshot["anchors"]["source"] != plan.source or snapshot["anchors"]["target"] != plan.target:
         return "stale", "plan no longer matches the pinned workspace"
     ref = expected["head"]["ref"]
-    builtin = (
+    source_tree = _tree_id(work, plan.source)
+    # Without a publisher, Git itself publishes onto an attached branch: a ref-only
+    # update when the candidate keeps the live trees, else a checked native checkout.
+    native = (
         not config.rebase_publisher
         and ownership["provider"] == "independent"
-        and ref
+        and ref is not None
         and ref.startswith("refs/heads/")
-        and prepared["head_tree"] == _tree_id(work, plan.source)
+    )
+    builtin = (
+        native
+        and prepared["head_tree"] == source_tree
         and prepared["index_tree"] == snapshot["anchors"]["index"]
         and prepared["worktree_tree"] == snapshot["anchors"]["tracked-worktree"]
         and prepared["raw"] == expected["raw"]
@@ -2311,29 +2423,31 @@ def publish_workspace(
             return "handoff", _handoff(work, candidate, detail or "workspace publisher cannot activate this checkout")
         return status, detail or f"workspace publisher reported {status} for {candidate}"
 
-    if builtin:
-        # No index/files will be installed, even transiently. Concurrent file
-        # writers commute with this atomic history-only activation.
-        journal = {
-            "version": 1,
-            "kind": "builtin",
-            "state": "pending",
-            "ref": ref,
-            "candidate": candidate,
-            "message": f"lgit rebase {ownership['name']}",
-        }
-        write_json(path, journal)
-        status, detail = _builtin_publish(root, work, state_dir, snapshot, prepared, journal)
-        _journal_result(path, journal, status, detail)
-        if status == "handoff":
-            return status, _handoff(work, candidate, detail)
-        return status, detail
-    return "handoff", _handoff(
-        work,
-        candidate,
-        "no authorized atomic ref/index/worktree publisher is available",
-        protected=expected["protected_stamps"],
-    )
+    if not builtin:
+        reason = (
+            _native_checkout_blocker(root, work, snapshot, prepared, source_tree)
+            if native
+            else "no authorized atomic ref/index/worktree publisher is available"
+        )
+        if reason is not None:
+            return "handoff", _handoff(work, candidate, reason, protected=expected["protected_stamps"])
+    journal = {
+        "version": 1,
+        "kind": "builtin" if builtin else "checkout",
+        "state": "pending",
+        "ref": ref,
+        "candidate": candidate,
+        "old": expected["head"]["oid"],
+        "from": source_tree,
+        "to": prepared["head_tree"],
+        "message": f"lgit rebase {ownership['name']}",
+    }
+    write_json(path, journal)
+    status, detail = _checked_publish(root, work, state_dir, snapshot, prepared, journal)
+    _journal_result(path, journal, status, detail)
+    if status == "handoff":
+        return status, _handoff(work, candidate, detail)
+    return status, detail
 
 
 def remove_workspace(root: Path, state_dir: Path) -> None:

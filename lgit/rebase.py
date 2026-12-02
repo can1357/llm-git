@@ -397,7 +397,7 @@ async def run_rebase(
                 backend = (
                     "configured atomic workspace backend"
                     if config.rebase_publisher
-                    else "private handoff unless the live tree is unchanged"
+                    else "Git checkout when the live checkout is clean, else private handoff"
                 )
                 print(f"publication: {backend}")
             print("plan only; no fetch, replay, publication or model calls")

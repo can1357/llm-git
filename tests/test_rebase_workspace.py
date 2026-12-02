@@ -548,13 +548,13 @@ def test_switch_to_same_oid_after_preflight_cannot_publish_old_branch(
     _git(root, "branch", "other")
     work = _candidate(root, state, plan)
     _finish(work, state)
-    publish = workspace._builtin_publish
+    publish = workspace._checked_publish
 
     def switch_first(*args, **kwargs):
         _git(root, "switch", "--quiet", "other")
         return publish(*args, **kwargs)
 
-    monkeypatch.setattr(workspace, "_builtin_publish", switch_first)
+    monkeypatch.setattr(workspace, "_checked_publish", switch_first)
     assert workspace.publish_workspace(root, work, state, plan, CommitConfig())[0] == "stale"
     assert _git(root, "symbolic-ref", "HEAD") == b"refs/heads/other\n"
     assert _git(root, "rev-parse", "main").decode().strip() == plan.source
@@ -585,7 +585,8 @@ def test_publisher_false_receipt_requires_recovery_before_abort(repo: tuple[Path
     assert not work.exists() and _head(root) == plan.source
 
 
-def test_ignored_live_collision_blocks_before_trusted_publisher_invocation(repo: tuple[Path, Path]) -> None:
+@pytest.mark.parametrize("publisher", [False, True])
+def test_ignored_live_collision_blocks_publication(repo: tuple[Path, Path], publisher: bool) -> None:
     root, state = repo
     (root / ".gitignore").write_text("/local-cache\n")
     old = _commit(root, "ignore local cache")
@@ -598,11 +599,81 @@ def test_ignored_live_collision_blocks_before_trusted_publisher_invocation(repo:
     plan = _plan(root, old, target)
     work = _candidate(root, state, plan)
     _finish(work, state)
-    config = CommitConfig(rebase_publisher=[sys.executable, "-c", "raise SystemExit(42)"])
+    config = CommitConfig(rebase_publisher=[sys.executable, "-c", "raise SystemExit(42)"] if publisher else [])
     result, reason = workspace.publish_workspace(root, work, state, plan, config)
     assert result == "handoff" and "ignored live data" in reason
     assert _head(root) == old
     assert (root / "local-cache").read_text() == "kept private locally\n"
+
+
+def test_clean_live_checkout_publishes_by_native_checkout(repo: tuple[Path, Path]) -> None:
+    root, state = repo
+    (root / ".gitignore").write_text("/build/\n")
+    (root / "edited").write_text("base\n")
+    (root / "removed").write_text("gone upstream\n")
+    old = _commit(root, "base")
+    _git(root, "switch", "-qc", "target")
+    (root / "edited").write_text("target\n")
+    (root / "removed").unlink()
+    (root / "added").write_text("new\n")
+    (root / "added").chmod(0o755)
+    target = _commit(root, "target")
+    _git(root, "switch", "-q", "main")
+    (root / "scratch").write_text("untracked notes\n")
+    (root / "build").mkdir()
+    (root / "build" / "out").write_text("ignored output\n")
+    plan = _plan(root, old, target)
+    work = _candidate(root, state, plan)
+    _finish(work, state)
+
+    status, detail = workspace.publish_workspace(root, work, state, plan, CommitConfig())
+
+    assert (status, detail) == ("published", f"checked out {target} on refs/heads/main")
+    assert _git(root, "symbolic-ref", "HEAD") == b"refs/heads/main\n" and _head(root) == target
+    assert _git(root, "status", "--porcelain") == b"?? scratch\n"
+    assert (root / "edited").read_text() == "target\n" and not (root / "removed").exists()
+    assert os.access(root / "added", os.X_OK)
+    assert (root / "build" / "out").read_text() == "ignored output\n"
+
+
+def test_dirty_live_checkout_is_handed_off_untouched(repo: tuple[Path, Path]) -> None:
+    root, state = repo
+    plan = _simple(repo)
+    (root / "notes").write_text("staged elsewhere\n")
+    _git(root, "add", "notes")
+    work = _candidate(root, state, plan)
+    _finish(work, state)
+
+    status, detail = workspace.publish_workspace(root, work, state, plan, CommitConfig())
+
+    assert status == "handoff" and "staged, unstaged" in detail
+    assert _head(root) == plan.source and (root / "file").read_text() == "base\n"
+    assert _git(root, "status", "--porcelain") == b"A  notes\n"
+
+
+def test_checkout_interrupted_before_ref_commit_finishes_on_continue(
+    repo: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, state = repo
+    plan = _simple(repo)
+    work = _candidate(root, state, plan)
+    _finish(work, state)
+    checkout = workspace._checkout_trees
+
+    def interrupted(live: Path, before: str, after: str) -> str | None:
+        assert checkout(live, before, after) is None
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(workspace, "_checkout_trees", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        workspace.publish_workspace(root, work, state, plan, CommitConfig())
+    assert _head(root) == plan.source and (root / "file").read_text() == "target\n"
+    monkeypatch.setattr(workspace, "_checkout_trees", checkout)
+
+    status, detail = workspace.publish_workspace(root, work, state, plan, CommitConfig())
+
+    assert status == "published" and "interrupted checkout" in detail
+    assert _head(root) == plan.target and _git(root, "status", "--porcelain") == b""
 
 
 def test_preflight_refuses_redirected_and_locked_source(

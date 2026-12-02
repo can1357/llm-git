@@ -1059,11 +1059,10 @@ def test_only_validated_exact_worker_regions_are_reused_on_continuation(tmp_path
         assert len(provider.requests) == 3
 
 
-def test_command_resumes_semantic_question_and_hands_off_the_resolved_commit(
+def test_command_resumes_semantic_question_and_publishes_the_resolved_commit(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from lgit.cli import main
-    from lgit.rebase_workspace import workspace_path
 
     monkeypatch.setenv("LGIT_REBASE_ISOLATION", "independent")
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
@@ -1106,13 +1105,12 @@ def test_command_resumes_semantic_question_and_hands_off_the_resolved_commit(
         (journal,) = (repo / ".git/llm-git/rebase").glob("*/transaction.json")
         assert "Which default" in json.loads(journal.read_bytes())["reason"]
         assert _git(repo, "rev-parse", "HEAD").stdout.strip() == old
-        assert main([*cmd, "--continue", "--context", "Retain the shared contract"]) == 2
-        assert json.loads(journal.read_bytes())["phase"] == "publishing"
-        work = workspace_path(journal.parent)
-        assert _git(work, "rev-parse", "HEAD^").stdout.strip() == target
-        assert _git(work, "show", "HEAD:a.txt").stdout == _content("contract retained", "incoming tail")
-        assert _git(repo, "rev-parse", "HEAD").stdout.strip() == old
-        assert main([*cmd, "--abort"]) == 0
+        assert main([*cmd, "--continue", "--context", "Retain the shared contract"]) == 0
+        assert not journal.exists()
+        assert _git(repo, "rev-parse", "HEAD^").stdout.strip() == target
+        assert _git(repo, "show", "HEAD:a.txt").stdout == _content("contract retained", "incoming tail")
+        assert file.read_text() == _content("contract retained", "incoming tail")
+        assert _git(repo, "status", "--porcelain").stdout == ""
 
 
 def test_empty_work_has_no_cache_client_or_judge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
