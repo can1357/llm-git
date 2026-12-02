@@ -1,6 +1,6 @@
-"""Formatting-only change detection and the ``lgit --fmt`` style commit.
+"""Formatting-only change detection and the ``lgit fmt`` style commit.
 
-``--fmt`` commits the formatting-only part of the pending changes as one ``style:`` commit without any
+``lgit fmt`` commits the formatting-only part of the pending changes as one ``style:`` commit without any
 model call; every other change stays pending exactly where it was (staged or unstaged).
 
 Formatting regions match by normalized tokens or language-specific syntax rules. In Rust, Python,

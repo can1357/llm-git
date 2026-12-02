@@ -6,7 +6,7 @@ Git commit message generator using AI via LiteLLM (or any OpenAI-compatible API)
 1. **Standard mode**: Single commit generation from staged/unstaged changes
 2. **Compose mode**: AI-powered splitting of large changesets into multiple atomic commits
 3. **Rewrite mode**: Batch rewriting of git history to conventional format
-4. **Format mode** (`--fmt`): commits only the formatting-only part of pending changes as `style:`, no LLM
+4. **Format mode** (`lgit fmt`): commits only the formatting-only part of pending changes as `style:`, no LLM
 
 **Two-phase generation (standard mode):**
 1. Analysis phase: Extract 0-6 detail points from diff using Sonnet/Opus
@@ -34,15 +34,23 @@ uv run lgit -m opus                         # Use Opus model
 uv run lgit Fixed regression from PR #123   # Add context
 
 # Compose mode - split large changesets into atomic commits
-uv run lgit --compose                       # Execute compose
-uv run lgit --compose --compose-preview     # Preview splits only
-uv run lgit --compose --compose-max-commits 3       # Limit to 3 commits
-uv run lgit --compose --compose-test-after-each     # Run tests after each
+uv run lgit compose                         # Execute compose
+uv run lgit compose --preview               # Preview splits only
+uv run lgit compose --max-commits 3         # Limit to 3 commits
 
 # Format mode - commit only formatting-only changes, no LLM
-uv run lgit --fmt                           # style: reformatted N files
-uv run lgit --fmt --dry-run                 # List files without committing
+uv run lgit fmt                             # style: reformatted N files
+uv run lgit fmt --dry-run                   # List files without committing
+
+# Rewrite mode - regenerate history's commit messages (creates a backup branch)
+uv run lgit rewrite --preview 10            # Preview the first 10 commits
+
+# Fixture tests - golden-file checks of message generation
+uv run lgit test --list                     # List fixtures
+uv run lgit test --filter NAME              # Run matching fixtures
 ```
+
+Mode features are leading command words (`compose`, `rewrite`, `fmt`, `test`, `rebase`, `resolve`, `verify-rebase`), each with its own parser in `lgit/cli.py` (`_command_parser`); anything else is standard mode, where the words become commit-message context. `lgit -- WORD ...` passes a command word as context.
 
 After `uv tool install .` (or installing the wheel) the `lgit` command is on `PATH` directly, no `uv run` prefix needed.
 
@@ -79,7 +87,7 @@ uv run pytest -k truncate                    # Match by name
 - `patch` - Hunk-level staging for compose mode
 - `pricing` - Token-usage parsing, per-model cost estimation, session spend accounting
 - `profile` - Lightweight timing / JSONL profiling
-- `reformat` - `--fmt`: extracts formatting regions using lexical and syntax-tree comparisons; commits them without an LLM
+- `reformat` - `lgit fmt`: extracts formatting regions using lexical and syntax-tree comparisons; commits them without an LLM
 - `repo` - Repository metadata detection
 - `style` - Terminal styling helpers
 - `synthesis` - Shared `CommitEvidence`: one diff/observation reading produces conventional analysis plus typed per-boundary changelog updates, using existing API accounting and prompt overrides
@@ -121,7 +129,7 @@ uv run pytest -k truncate                    # Match by name
    - Planning targets are per-file (`F...`) for small snapshots and per-path-area (`A...`) for large ones (`_build_planning_index`). Area subdivision stops once `COMPOSE_AREA_TARGET_MIN_COUNT` (24) targets exist and never exceeds `COMPOSE_AREA_TARGET_MAX_COUNT` (48), so a monorepo plans over ~30 workstream-sized areas instead of hundreds of single files — the signal a planner needs to split by subsystem rather than bucket alphabetically
    - Model output is accepted as area IDs, file IDs, or paths: `PlanningIndex.aliases` maps every file id and path back to its area, so a planner that answers with paths is normalized instead of silently falling back
    - `_split_grab_bag_groups` is a structural backstop: any returned group spanning `COMPOSE_GRAB_BAG_WORKSTREAM_THRESHOLD` (5) or more workstreams is partitioned per workstream while `max_commits` slots remain, keeping the model's own rationale on the partition that matches it
-   - `--compose-max-commits` defaults to 32; each group still holds whole workstreams, so the ceiling bounds commits, not areas
+   - `lgit compose --max-commits` defaults to 32; each group still holds whole workstreams, so the ceiling bounds commits, not areas
 4. Hunk binding for files claimed by several groups (`_bind_compose_plan`): with a judge, `_bind_with_judge` asks one `choice` question per hunk over the file's candidate groups (criteria = `type(scope): rationale`, state = the file's hunks; all files concurrent, ~1s wall), accepts choices at ≥ `COMPOSE_BIND_CONFIDENCE_FLOOR` (0.5), and hands the rest to the deterministic fallback (earliest candidate in dependency order) — judgments are deterministic, so there is no repair round. Without a judge, `_bind_with_model` runs the batched `compose-bind` calls on the analysis model plus one repair round, as before
 5. Dependency order - Topological sort (Kahn's algorithm) to ensure working state
 6. Display proposed splits, optionally stop (preview mode)
@@ -135,7 +143,7 @@ uv run pytest -k truncate                    # Match by name
    - Create commit + capture new HEAD hash
    - Optionally run tests
 
-**Format Mode** (`lgit/reformat.py`, `--fmt`):
+**Format Mode** (`lgit/reformat.py`, `lgit fmt`):
 1. `plan_formatting()` reads every pending content-only modification of a regular file: staged-only files from the index, unstaged-only files from the worktree (`hash-object --stdin-paths`, clean filters applied); files with both are skipped and reported. Unknown languages (by suffix), binaries, renames and mode changes are never touched.
 2. `reformat_only()` matches reordered sibling imports with `syntax_tree`, then extracts equivalent regions from the line diff. `format_tree` canonicalizes parser-confirmed changes for JS/TS/JSX/TSX, Python, Rust, and Go; Python also checks CPython AST equivalence. `format_data` handles JSON, YAML, and CSS; `format_markdown` compares Markdown structure and delegates supported fences to their language. Candidates are checked against the full file before committing.
 3. `commit_formatting()` builds the style commit in a temporary index, checks HEAD before updating the ref, and advances unstaged files' index entries so content edits stay unstaged. Hooks are skipped; signing and signoff are honored.

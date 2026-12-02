@@ -175,7 +175,7 @@ class TestRunner:
 
 
 async def run_test_mode(args: Any, config: CommitConfig) -> TestSummary:
-    """CLI entry point for ``--test`` fixture mode."""
+    """CLI entry point for ``lgit test``."""
 
     from . import fixtures_dir as default_fixtures_dir
     from . import list_fixtures as package_list_fixtures
@@ -183,7 +183,7 @@ async def run_test_mode(args: Any, config: CommitConfig) -> TestSummary:
 
     root = Path(_arg(args, "fixtures_dir") or default_fixtures_dir())
 
-    if bool(_arg(args, "test_list", False)):
+    if bool(_arg(args, "list", False)):
         names = package_list_fixtures(root)
         if names:
             print(f"Available fixtures ({len(names)}):")
@@ -193,20 +193,20 @@ async def run_test_mode(args: Any, config: CommitConfig) -> TestSummary:
             print(f"No fixtures found in {root}")
         return TestSummary(total=len(names), no_golden=len(names))
 
-    commit_hash = _arg(args, "test_add")
+    commit_hash = _arg(args, "add")
     if commit_hash:
-        name = _arg(args, "test_name")
+        name = _arg(args, "name")
         if not name:
-            raise ValueError("--test-name is required with --test-add")
+            raise ValueError("--name is required with --add")
         print(f"Creating fixture '{name}' from commit {commit_hash}...")
         await add_fixture(root, str(commit_hash), str(name), _arg(args, "dir", "."), config)
         print(f"Created fixture at {root / str(name)}")
-        print("Run with --test-update to generate golden files")
+        print("Run lgit test --update to generate golden files")
         return TestSummary(total=1, no_golden=1)
 
-    runner = TestRunner(root, config).with_filter(_arg(args, "test_filter"))
+    runner = TestRunner(root, config).with_filter(_arg(args, "filter"))
 
-    if bool(_arg(args, "test_update", False)):
+    if bool(_arg(args, "update", False)):
         print("Updating golden files...")
         updated = await runner.update_all()
         print(f"Updated {len(updated)} fixtures:")
@@ -235,7 +235,7 @@ async def run_test_mode(args: Any, config: CommitConfig) -> TestSummary:
         f"Total: {summary.total} | Passed: {summary.passed} | Failed: {summary.failed} | No golden: {summary.no_golden} | Errors: {summary.errors}"
     )
 
-    report_path = _arg(args, "test_report")
+    report_path = _arg(args, "report")
     if report_path:
         fixtures = load_fixtures(root, runner.fixture_names())
         generate_html_report(results, fixtures, report_path)

@@ -9,7 +9,7 @@ from lgit import cli, git
 
 
 def test_reserved_commands_still_work_as_commit_message_context() -> None:
-    for command in ("resolve", "verify-rebase"):
+    for command in cli._COMMANDS:
         assert cli.parse_args(["--", command, "the", "issue"]).context == [command, "the", "issue"]
     assert cli.parse_args(["resolve", "--", "-my file"]).paths == ["-my file"]
 

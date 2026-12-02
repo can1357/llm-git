@@ -175,7 +175,7 @@ def test_zsh_completion_brace_expansion_is_unquoted() -> None:
     # The buggy whole-token quoting must never reappear.
     assert "'{-h,--help}" not in script
     # Choice values stay inside the quoted body (the bare `(...)` is not shell syntax).
-    assert ":mode:(staged commit unstaged compose)'" in script
+    assert ":mode:(staged commit unstaged)'" in script
     # Sourced installs register the completer instead of calling it at source time.
     assert "compdef _lgit lgit" in script
 

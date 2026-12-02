@@ -523,7 +523,7 @@ def test_fmt_commits_formatting_and_keeps_other_changes_pending(repo, run_git, r
     worktree = "fn f(\n\ta: u8,\n\tb: u8,\n) -> u8 {\n\ta * b\n}\n"
     (repo / "lib.rs").write_text(worktree, encoding="utf-8")
 
-    result = run_lgit(repo, "--fmt")
+    result = run_lgit(repo, "fmt")
 
     assert result.returncode == 0, result.stderr
     assert run_git(repo, "log", "-1", "--format=%s").stdout.strip() == "style: reformatted lib.rs"
@@ -545,7 +545,7 @@ def test_fmt_reads_staged_files_from_the_index_and_skips_partially_staged_ones(r
     run_git(repo, "add", "a.rs", "b.rs", "c.rs")
     (repo / "c.rs").write_text(exploded + "fn h() {}\n", encoding="utf-8")
 
-    result = run_lgit(repo, "--fmt")
+    result = run_lgit(repo, "fmt")
 
     assert result.returncode == 0, result.stderr
     assert run_git(repo, "show", "--name-only", "--format=", "HEAD").stdout.split() == ["a.rs"]
@@ -763,7 +763,7 @@ def test_fmt_splits_document_formatting_from_content_in_each_file(repo, run_git,
         (repo / name).write_text(new, encoding="utf-8")
     run_git(repo, "add", "data.json", "example.sublime-syntax", "guide.md")
 
-    result = run_lgit(repo, "--fmt")
+    result = run_lgit(repo, "fmt")
 
     assert result.returncode == 0, result.stderr
     assert run_git(repo, "log", "-1", "--format=%s").stdout.strip() == "style: reformatted 8 files"
@@ -864,7 +864,7 @@ def test_fmt_path_overrides_and_explanations(repo, run_git, run_lgit) -> None:
     (repo / "pending.json").write_text('{"x": 1}\n', encoding="utf-8")
     (repo / "untracked").write_text("new\n", encoding="utf-8")
 
-    result = run_lgit(repo, "--fmt", "--dry-run", "--fmt-explain")
+    result = run_lgit(repo, "fmt", "--dry-run", "--explain")
 
     assert result.returncode == 0, result.stderr
     for line in (

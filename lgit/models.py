@@ -22,7 +22,6 @@ class Mode(StrEnum):
     STAGED = "staged"
     COMMIT = "commit"
     UNSTAGED = "unstaged"
-    COMPOSE = "compose"
 
     @classmethod
     def from_raw(cls, raw: str | Self) -> Self:

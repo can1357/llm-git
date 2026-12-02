@@ -63,7 +63,20 @@ from .tokens import create_token_counter
 from .validation import check_type_scope_consistency, validate_commit_message, validate_summary_quality
 
 _COMPLETION_SHELLS = ("bash", "zsh", "fish", "powershell", "elvish")
-_COMMANDS = ("rebase", "resolve", "verify-rebase")
+# Leading command words, each with its own parser; anything else is standard mode.
+_COMMANDS = {
+    "compose": "Split the staged changes into atomic commits; stages everything first when nothing is staged.",
+    "rewrite": "Rewrite commit messages in history as conventional commits.",
+    "fmt": "Commit only the formatting-only part of pending changes as a style commit, without any LLM call.",
+    "test": "Run the commit-message fixture tests.",
+    "rebase": "Prepare and verify a rebase in an isolated checkout.",
+    "resolve": "Resolve selected unmerged paths in the current checkout without advancing Git.",
+    "verify-rebase": "Audit a rewritten commit range without touching the checkout or contacting a model.",
+}
+_HISTORY_COMMANDS = ("rebase", "resolve", "verify-rebase")
+# Options whose value is a filesystem path; shell completions offer files for them.
+_PATH_OPTIONS = ("--reorder", "--config", "--dir", "--debug-output", "--trace-output", "--fixtures-dir", "--report")
+_LLM_DEBUG_HELP = "write raw LLM/debug artifacts to DIR"
 
 
 class _ScopeUnchanged:
@@ -74,16 +87,17 @@ _SCOPE_UNCHANGED = _ScopeUnchanged()
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the public command-line parser."""
+    """Build the standard-mode parser: ``lgit [OPTIONS] [CONTEXT ...]`` with no leading command word."""
     parser = argparse.ArgumentParser(
         prog="lgit",
         description="Generate conventional git commit messages with an LLM.",
         epilog=(
-            "Commands: rebase WHERE, resolve [PATH ...], verify-rebase OLD_TIP. "
+            "Commands: compose, rewrite, fmt, test, rebase WHERE, resolve [PATH ...], verify-rebase OLD_TIP. "
             "Use 'lgit COMMAND --help' for details, or 'lgit -- WORD ...' for commit-message context."
         ),
         allow_abbrev=False,
     )
+    parser.set_defaults(command=None)
 
     parser.add_argument("context", nargs="*", help="additional context passed to the model")
 
@@ -96,8 +110,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--copy", action="store_true", help="copy the generated message to the clipboard instead of committing"
     )
     standard.add_argument("--dry-run", action="store_true", help="print the generated message without committing")
-    standard.add_argument("--push", "-p", action="store_true", help="push after creating a commit")
-    standard.add_argument("--model", "-m", help="model override for analysis and summary calls")
+    standard.add_argument(
+        "--fast", "-f", action="store_true", help="use one LLM call to generate the complete commit message"
+    )
+    standard.add_argument(
+        "--exclude-old-message", action="store_true", help="exclude old commit messages from commit-mode diffs/prompts"
+    )
+    _add_model_argument(standard)
 
     footers = parser.add_argument_group("footers and git commit options")
     footers.add_argument("--fixes", nargs="+", action="append", metavar="REF", help="add Fixes trailers")
@@ -105,69 +124,31 @@ def build_parser() -> argparse.ArgumentParser:
     footers.add_argument("--resolves", nargs="+", action="append", metavar="REF", help="add Resolves trailers")
     footers.add_argument("--refs", nargs="+", action="append", metavar="REF", help="add Refs trailers")
     footers.add_argument("--breaking", action="store_true", help="add a BREAKING CHANGE trailer")
-    footers.add_argument("--sign", "-S", action="store_true", help="GPG-sign the commit")
-    footers.add_argument("--signoff", "-s", action="store_true", help="add a Signed-off-by trailer")
     footers.add_argument("--amend", action="store_true", help="amend HEAD instead of creating a new commit")
     footers.add_argument("--skip-hooks", "-n", action="store_true", help="pass --no-verify to git commit")
+    _add_commit_arguments(footers)
+    _add_changelog_argument(parser)
 
     parser.add_argument("--completions", choices=_COMPLETION_SHELLS, help="print a shell-completion script")
+    _add_common_arguments(parser, debug_help=_LLM_DEBUG_HELP)
+    return parser
 
-    routes = parser.add_argument_group("modes")
-    routes.add_argument(
-        "--fast", "-f", action="store_true", help="use one LLM call to generate the complete commit message"
-    )
-    routes.add_argument("--rewrite", action="store_true", help="rewrite recent commit messages")
-    routes.add_argument(
-        "--fmt",
-        action="store_true",
-        help="commit only the formatting-only part of pending changes as a style commit, without any LLM call",
-    )
-    routes.add_argument("--fmt-explain", action="store_true", help="show why --fmt skipped pending files")
-    routes.add_argument("--test", action="store_true", help="run fixture-test mode")
 
-    rewrite = parser.add_argument_group("rewrite")
-    rewrite.add_argument(
-        "--rewrite-preview", type=int, metavar="N", help="preview the first N commits without rewriting"
-    )
-    rewrite.add_argument("--rewrite-start", metavar="REF", help="oldest commit/ref to include in rewrite mode")
-    rewrite.add_argument(
-        "--rewrite-parallel", type=int, default=10, metavar="N", help="maximum parallel rewrite generations"
-    )
-    rewrite.add_argument(
-        "--rewrite-dry-run", action="store_true", help="generate rewrite messages without applying them"
-    )
-    rewrite.add_argument(
-        "--rewrite-hide-old-types", action="store_true", help="hide old conventional types in rewrite previews"
-    )
-    rewrite.add_argument(
-        "--exclude-old-message", action="store_true", help="exclude old commit messages from commit-mode diffs/prompts"
-    )
+def _add_model_argument(parser: argparse._ActionsContainer) -> None:
+    parser.add_argument("--model", "-m", help="model override for every LLM role")
 
-    compose = parser.add_argument_group("compose")
-    compose.add_argument("--compose", action="store_true", help="split current worktree changes into multiple commits")
-    compose.add_argument("--compose-preview", action="store_true", help="plan compose commits without applying them")
-    compose.add_argument("--compose-max-commits", type=int, metavar="N", help="maximum compose commits to plan")
-    compose.add_argument(
-        "--compose-test-after-each", action="store_true", help="run configured test command after each compose commit"
-    )
 
+def _add_commit_arguments(parser: argparse._ActionsContainer) -> None:
+    parser.add_argument("--sign", "-S", action="store_true", help="GPG-sign created commits")
+    parser.add_argument("--signoff", "-s", action="store_true", help="add a Signed-off-by trailer")
+    parser.add_argument("--push", "-p", action="store_true", help="push after committing")
+
+
+def _add_changelog_argument(parser: argparse.ArgumentParser) -> None:
     changelog = parser.add_argument_group("changelog")
     changelog.add_argument(
         "--no-changelog", action="store_true", help="disable changelog generation for this invocation"
     )
-
-    _add_common_arguments(parser, debug_help="write raw LLM/debug artifacts to DIR")
-
-    tests = parser.add_argument_group("test")
-    tests.add_argument("--test-update", action="store_true", help="update fixture snapshots")
-    tests.add_argument("--test-add", metavar="COMMIT", help="add a fixture from COMMIT")
-    tests.add_argument("--test-name", metavar="NAME", help="fixture name for --test-add")
-    tests.add_argument("--test-filter", metavar="PATTERN", help="only run fixtures matching PATTERN")
-    tests.add_argument("--test-list", action="store_true", help="list fixtures")
-    tests.add_argument("--fixtures-dir", metavar="DIR", help="fixture directory")
-    tests.add_argument("--test-report", metavar="FILE", help="write fixture-test report")
-
-    return parser
 
 
 def _add_common_arguments(parser: argparse.ArgumentParser, *, debug_help: str, configurable: bool = True) -> None:
@@ -182,42 +163,88 @@ def _add_common_arguments(parser: argparse.ArgumentParser, *, debug_help: str, c
 
 
 def _command_parser(command: str) -> argparse.ArgumentParser:
-    descriptions = {
-        "rebase": "Prepare and verify a rebase in an isolated checkout.",
-        "resolve": "Resolve selected unmerged paths in the current checkout without advancing Git.",
-        "verify-rebase": "Audit a rewritten commit range without touching the checkout or contacting a model.",
-    }
-    parser = argparse.ArgumentParser(prog=f"lgit {command}", description=descriptions[command], allow_abbrev=False)
+    parser = argparse.ArgumentParser(prog=f"lgit {command}", description=_COMMANDS[command], allow_abbrev=False)
     parser.set_defaults(command=command)
-    if command == "verify-rebase":
-        parser.add_argument("old_tip", metavar="OLD_TIP", help="tip of the branch before the rewrite")
-        parser.add_argument("--new-tip", default="HEAD", metavar="REF", help="rewritten tip (default: HEAD)")
-        parser.add_argument("--old-base", metavar="REF", help="exclusive boundary of the original range")
-        parser.add_argument("--onto", metavar="REF", help="exclusive boundary of the rewritten range")
-        parser.add_argument("--json", dest="json_output", action="store_true", help="emit a machine-readable audit")
-    elif command == "resolve":
-        parser.add_argument(
-            "paths", nargs="*", metavar="PATH", help="literal conflicted path or directory (default: all)"
-        )
-        parser.add_argument(
-            "--dry-run", action="store_true", help="explain the conflicts without staging or calling a model"
-        )
-        parser.add_argument("--context", metavar="INTENT", help="supply intent or answer a pending conflict question")
-        parser.epilog = "Only resolutions are staged. lgit never continues the merge, rebase, cherry-pick, revert, or stash operation."
-    else:
-        parser.add_argument("where", nargs="?", help="destination ref, or upstream cutoff when using --onto")
-        parser.add_argument("--onto", metavar="REF", help="replay the commits after WHERE onto REF")
-        parser.add_argument("--reorder", metavar="PLAN", type=Path, help="read the requested commit order from PLAN")
-        parser.add_argument("--no-merges", action="store_true", help="explicitly flatten local merges")
-        parser.add_argument("--dry-run", action="store_true", help="show the local plan without replaying or fetching")
-        parser.add_argument("--context", metavar="INTENT", help="supply rebase intent or answer a pending decision")
-        recovery = parser.add_mutually_exclusive_group()
-        recovery.add_argument(
-            "--continue", dest="resume", nargs="?", const="", metavar="ID", help="resume a private rebase transaction"
-        )
-        recovery.add_argument("--abort", nargs="?", const="", metavar="ID", help="abort a private rebase transaction")
-        parser.epilog = "Local merges are preserved unless --no-merges is given. A private handoff does not change the live checkout."
-    _add_common_arguments(parser, debug_help="write timing artifacts to DIR", configurable=command != "verify-rebase")
+    match command:
+        case "compose":
+            parser.add_argument("--preview", action="store_true", help="plan the commits without creating them")
+            parser.add_argument("--max-commits", type=int, metavar="N", help="maximum commits to plan (default: 32)")
+            _add_model_argument(parser)
+            _add_commit_arguments(parser)
+            _add_changelog_argument(parser)
+        case "rewrite":
+            parser.add_argument("--start", metavar="REF", help="oldest commit/ref to include")
+            parser.add_argument(
+                "--preview", type=int, metavar="N", help="preview the first N commits without rewriting"
+            )
+            parser.add_argument("--dry-run", action="store_true", help="generate messages without rewriting history")
+            parser.add_argument(
+                "--parallel", type=int, default=10, metavar="N", help="maximum parallel generations (default: 10)"
+            )
+            parser.add_argument("--hide-old-types", action="store_true", help="hide old conventional types in previews")
+            _add_model_argument(parser)
+        case "fmt":
+            parser.add_argument(
+                "--dry-run", action="store_true", help="list the files and the message without committing"
+            )
+            parser.add_argument("--explain", action="store_true", help="show why pending files were skipped")
+            _add_commit_arguments(parser)
+        case "test":
+            parser.add_argument("--list", action="store_true", help="list fixtures")
+            parser.add_argument("--filter", metavar="PATTERN", help="only run fixtures matching PATTERN")
+            parser.add_argument("--update", action="store_true", help="update fixture snapshots")
+            parser.add_argument("--add", metavar="COMMIT", help="add a fixture from COMMIT")
+            parser.add_argument("--name", metavar="NAME", help="fixture name for --add")
+            parser.add_argument("--fixtures-dir", metavar="DIR", help="fixture directory")
+            parser.add_argument("--report", metavar="FILE", help="write an HTML fixture-test report to FILE")
+            _add_model_argument(parser)
+        case "verify-rebase":
+            parser.add_argument("old_tip", metavar="OLD_TIP", help="tip of the branch before the rewrite")
+            parser.add_argument("--new-tip", default="HEAD", metavar="REF", help="rewritten tip (default: HEAD)")
+            parser.add_argument("--old-base", metavar="REF", help="exclusive boundary of the original range")
+            parser.add_argument("--onto", metavar="REF", help="exclusive boundary of the rewritten range")
+            parser.add_argument("--json", dest="json_output", action="store_true", help="emit a machine-readable audit")
+        case "resolve":
+            parser.add_argument(
+                "paths", nargs="*", metavar="PATH", help="literal conflicted path or directory (default: all)"
+            )
+            parser.add_argument(
+                "--dry-run", action="store_true", help="explain the conflicts without staging or calling a model"
+            )
+            parser.add_argument(
+                "--context", metavar="INTENT", help="supply intent or answer a pending conflict question"
+            )
+            parser.epilog = "Only resolutions are staged. lgit never continues the merge, rebase, cherry-pick, revert, or stash operation."
+        case "rebase":
+            parser.add_argument("where", nargs="?", help="destination ref, or upstream cutoff when using --onto")
+            parser.add_argument("--onto", metavar="REF", help="replay the commits after WHERE onto REF")
+            parser.add_argument(
+                "--reorder", metavar="PLAN", type=Path, help="read the requested commit order from PLAN"
+            )
+            parser.add_argument("--no-merges", action="store_true", help="explicitly flatten local merges")
+            parser.add_argument(
+                "--dry-run", action="store_true", help="show the local plan without replaying or fetching"
+            )
+            parser.add_argument("--context", metavar="INTENT", help="supply rebase intent or answer a pending decision")
+            recovery = parser.add_mutually_exclusive_group()
+            recovery.add_argument(
+                "--continue",
+                dest="resume",
+                nargs="?",
+                const="",
+                metavar="ID",
+                help="resume a private rebase transaction",
+            )
+            recovery.add_argument(
+                "--abort", nargs="?", const="", metavar="ID", help="abort a private rebase transaction"
+            )
+            parser.epilog = "Local merges are preserved unless --no-merges is given. A private handoff does not change the live checkout."
+    history = command in _HISTORY_COMMANDS
+    _add_common_arguments(
+        parser,
+        debug_help="write timing artifacts to DIR" if history else _LLM_DEBUG_HELP,
+        configurable=command != "verify-rebase",
+    )
     return parser
 
 
@@ -240,19 +267,33 @@ def _validate_rebase_args(parser: argparse.ArgumentParser, args: argparse.Namesp
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """Parse command-line arguments."""
+    """Parse command-line arguments; a leading command word selects that command's parser."""
     if argv is None:
         argv = sys.argv[1:]
     if argv and argv[0] in _COMMANDS:
         parser = _command_parser(argv[0])
         args = parser.parse_args(argv[1:])
-        if args.command == "rebase":
-            _validate_rebase_args(parser, args)
     else:
         parser = build_parser()
         args = parser.parse_args(argv)
-        _validate_arg_conflicts(parser, args)
+    _validate_args(parser, args)
     return args
+
+
+def _validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    match args.command:
+        case None if args.mode == Mode.COMMIT.value and not args.target:
+            parser.error("--target is required with --mode commit")
+        case "rebase":
+            _validate_rebase_args(parser, args)
+        case "compose" if args.max_commits is not None and args.max_commits < 1:
+            parser.error("--max-commits must be at least 1")
+        case "rewrite" if args.parallel < 1:
+            parser.error("--parallel must be at least 1")
+        case "rewrite" if args.preview is not None and args.preview < 0:
+            parser.error("--preview must be non-negative")
+        case "test" if args.add and not args.name:
+            parser.error("--name is required with --add")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -282,7 +323,7 @@ async def run_cli(args: argparse.Namespace) -> int:
     collector = profile.create_timing_collector(profile.timings_enabled(args))
     args._timing_collector = collector
     try:
-        command = getattr(args, "command", None)
+        command = args.command
         if command == "verify-rebase":
             from .verify_rebase import run_verify_rebase
 
@@ -307,18 +348,19 @@ async def run_cli(args: argparse.Namespace) -> int:
         with profile.section("init_cache", collector):
             cache.LlmCache.init(config)
 
-        if _wants_test(args):
+        if command == "test":
             return await _run_test_mode(args, config)
 
         with profile.section("ensure_git_repo", collector):
             git.ensure_git_repo(args.dir)
 
-        if args.fmt:
-            return _run_fmt(args, config)
-        if _wants_rewrite(args):
-            return await _run_rewrite(args, config)
-        if _wants_compose(args):
-            return await _run_compose(args, config)
+        match command:
+            case "fmt":
+                return _run_fmt(args, config)
+            case "rewrite":
+                return await _run_rewrite(args, config)
+            case "compose":
+                return await _run_compose(args, config)
         return await _run_standard(args, config)
     finally:
         try:
@@ -363,8 +405,6 @@ async def _run_history_command(args: argparse.Namespace, config: CommitConfig) -
 async def _run_standard(args: argparse.Namespace, config: CommitConfig) -> int:
     collector = _timing_collector(args)
     mode = Mode.from_raw(args.mode)
-    if mode is Mode.COMPOSE:
-        return await _run_compose(args, config)
 
     if mode is Mode.STAGED:
         with profile.section("auto_stage_if_needed", collector):
@@ -509,10 +549,10 @@ async def _run_standard(args: argparse.Namespace, config: CommitConfig) -> int:
 def _run_fmt(args: argparse.Namespace, config: CommitConfig) -> int:
     """Commit the formatting-only regions of every pending modification; everything else stays pending."""
 
-    plan = reformat.plan_formatting(args.dir, explain=args.fmt_explain)
+    plan = reformat.plan_formatting(args.dir, explain=args.explain)
     for path, reason in plan.skipped:
         print(f"  {path}: {reason}")
-    if plan.partially_staged and not args.fmt_explain:
+    if plan.partially_staged and not args.explain:
         style.status(
             f"{style.info('›')} "
             f"{style.dim(f'Skipped {len(plan.partially_staged)} files with both staged and unstaged changes')}"
@@ -552,7 +592,7 @@ async def _run_compose(args: argparse.Namespace, config: CommitConfig) -> int:
     if hashes:
         noun = "commit" if len(hashes) == 1 else "commits"
         print(style.success(f"{style.icons.SUCCESS} Created {len(hashes)} compose {noun}"))
-    elif args.compose_preview:
+    elif args.preview:
         print("Compose preview written; no commits created.")
     else:
         print("No compose commits created.")
@@ -624,7 +664,7 @@ async def _run_test_mode(args: argparse.Namespace, config: CommitConfig) -> int:
 
 
 def _load_config(args: argparse.Namespace) -> CommitConfig:
-    if getattr(args, "command", None) in ("rebase", "resolve"):
+    if args.command in ("rebase", "resolve"):
         return CommitConfig.load(args.config, resolve_secrets=False)
     config = CommitConfig.load(args.config)
     _apply_commit_options(args, config)
@@ -632,19 +672,21 @@ def _load_config(args: argparse.Namespace) -> CommitConfig:
 
 
 def _apply_commit_options(args: argparse.Namespace, config: CommitConfig) -> None:
-    if args.model:
-        resolved_model = resolve_model_name(args.model)
+    """Apply config overrides from whichever of these options the selected command accepts."""
+    options = vars(args)
+    if model := options.get("model"):
+        resolved_model = resolve_model_name(model)
         config.analysis_model = resolved_model
         config.summary_model = resolved_model
         config.map_model = resolved_model
         config.fast_model = resolved_model
-    if args.sign:
+    if options.get("sign"):
         config.gpg_sign = True
-    if args.signoff:
+    if options.get("signoff"):
         config.signoff = True
-    if args.no_changelog:
+    if options.get("no_changelog"):
         config.changelog_enabled = False
-    if args.exclude_old_message:
+    if options.get("exclude_old_message"):
         config.exclude_old_message = True
 
 
@@ -662,11 +704,11 @@ def _read_change_inputs(mode: Mode, args: argparse.Namespace, config: CommitConf
 
 def _auto_stage_if_needed(args: argparse.Namespace, config: CommitConfig) -> None:
     try:
-        git.get_git_diff(Mode.STAGED, args.target, args.dir, config)
+        git.get_git_diff(Mode.STAGED, None, args.dir, config)
     except NoChanges:
         has_unstaged = True
         try:
-            git.get_git_diff(Mode.UNSTAGED, args.target, args.dir, config)
+            git.get_git_diff(Mode.UNSTAGED, None, args.dir, config)
         except NoChanges:
             has_unstaged = False
         untracked = git.run_git(["ls-files", "--others", "--exclude-standard"], cwd=args.dir).stdout
@@ -1311,58 +1353,6 @@ def _flatten(values: Iterable[Iterable[str]] | None) -> list[str]:
     return [item for group in values for item in group if item]
 
 
-def _wants_compose(args: argparse.Namespace) -> bool:
-    return bool(args.compose or args.compose_preview or args.mode == Mode.COMPOSE.value)
-
-
-def _wants_rewrite(args: argparse.Namespace) -> bool:
-    return bool(args.rewrite or args.rewrite_preview is not None or args.rewrite_dry_run)
-
-
-def _wants_test(args: argparse.Namespace) -> bool:
-    return bool(
-        args.test
-        or args.test_update
-        or args.test_add
-        or args.test_name
-        or args.test_filter
-        or args.test_list
-        or args.fixtures_dir
-        or args.test_report
-    )
-
-
-def _validate_arg_conflicts(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    selected_routes = [
-        name
-        for name, active in (
-            ("--fmt", bool(args.fmt)),
-            ("--compose", _wants_compose(args)),
-            ("--rewrite", _wants_rewrite(args)),
-            ("--test", _wants_test(args)),
-        )
-        if active
-    ]
-    if len(selected_routes) > 1:
-        parser.error(f"conflicting modes: {' and '.join(selected_routes)}")
-    if args.fast and selected_routes:
-        parser.error("--fast cannot be combined with fmt, compose, rewrite, or test mode")
-    if args.fmt_explain and not args.fmt:
-        parser.error("--fmt-explain requires --fmt")
-    if args.fmt and (args.mode != Mode.STAGED.value or args.amend):
-        parser.error("--fmt commits pending changes on top of HEAD; it cannot be combined with --mode or --amend")
-    if args.mode == Mode.COMMIT.value and not args.target:
-        parser.error("--target is required with --mode commit")
-    if args.test_add and not args.test_name:
-        parser.error("--test-name is required with --test-add")
-    if args.rewrite_parallel is not None and args.rewrite_parallel < 1:
-        parser.error("--rewrite-parallel must be at least 1")
-    if args.rewrite_preview is not None and args.rewrite_preview < 0:
-        parser.error("--rewrite-preview must be non-negative")
-    if args.compose_max_commits is not None and args.compose_max_commits < 1:
-        parser.error("--compose-max-commits must be at least 1")
-
-
 def _completion_script(shell: str) -> str:
     base = _completion_specs(build_parser())
     routes = {name: _completion_specs(_command_parser(name)) for name in _COMMANDS}
@@ -1429,6 +1419,7 @@ def _bash_completion(specs: list[dict[str, Any]], routes: dict[str, list[dict[st
         f"            {name}) options={_sh_single_quote(' '.join(_completion_options(items)))} ;;"
         for name, items in routes.items()
     )
+    path_prev = " || ".join(f"$prev == {option}" for option in _PATH_OPTIONS)
     cases = "\n".join(
         f'        {"|".join(spec["options"])}) COMPREPLY=( $(compgen -W {_sh_single_quote(" ".join(spec["choices"]))} -- "$cur") ); return ;;'
         for spec in specs
@@ -1443,8 +1434,7 @@ def _bash_completion(specs: list[dict[str, Any]], routes: dict[str, list[dict[st
         "        esac\n"
         "    fi\n"
         "    if [[ -n $options ]]; then\n"
-        "        if [[ $prev == --reorder || $prev == --config || $prev == --dir || $prev == --debug-output || $prev == --trace-output "
-        "|| ( ${COMP_WORDS[1]} == resolve && $cur != -* ) ]]; then\n"
+        f"        if [[ {path_prev} || ( ${{COMP_WORDS[1]}} == resolve && $cur != -* ) ]]; then\n"
         '            COMPREPLY=(); while IFS= read -r match; do COMPREPLY+=("$match"); done < <(compgen -f -- "$cur")\n'
         '        else\n            COMPREPLY=( $(compgen -W "$options" -- "$cur") )\n        fi\n        return\n    fi\n'
         f'    case "$prev" in\n{cases}\n    esac\n'
@@ -1472,9 +1462,12 @@ def _zsh_completion(specs: list[dict[str, Any]], routes: dict[str, list[dict[str
         "verify-rebase": "1:original tip:_files",
     }
     for name, items in routes.items():
+        arguments = [_zsh_option_spec(spec) for spec in items]
+        if name in positionals:
+            arguments.append(f"'{positionals[name]}'")
         lines.extend([f"      {name})", "        _arguments -s -S \\"])
-        lines.extend(f"          {_zsh_option_spec(spec)} \\" for spec in items)
-        lines.extend([f"          '{positionals[name]}'", "        ;;"])
+        lines.extend(f"          {argument} \\" for argument in arguments[:-1])
+        lines.extend([f"          {arguments[-1]}", "        ;;"])
     lines.extend(["    esac", "    return", "  fi", "  _arguments -s -S \\"])
     lines.extend(f"    {_zsh_option_spec(spec)} \\" for spec in specs)
     lines.extend(
@@ -1546,7 +1539,7 @@ def _fish_completion(specs: list[dict[str, Any]], routes: dict[str, list[dict[st
                 parts.extend(("-xa", " ".join(spec["choices"])))
             elif spec["takes_value"] and not spec["optional_value"]:
                 parts.append("-r")
-                if long in {"reorder", "config", "dir", "debug-output", "trace-output"}:
+                if f"--{long}" in _PATH_OPTIONS:
                     parts.append("-F")
             if spec["help"]:
                 parts.extend(("-d", spec["help"]))

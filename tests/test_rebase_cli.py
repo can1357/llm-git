@@ -265,10 +265,10 @@ def test_shell_completion_follows_first_token_route(shell: str) -> None:
     rebase = _complete(shell, executable, ["lgit", "rebase", "--"])
     for option in ("--onto", "--reorder", "--no-merges", "--continue", "--abort", "--context"):
         assert option in rebase
-    assert "--compose" not in rebase
+    assert "--amend" not in rebase
     resolve = _complete(shell, executable, ["lgit", "resolve", "--"])
     assert "--dry-run" in resolve and "--context" in resolve and "--continue" not in resolve
     audit = _complete(shell, executable, ["lgit", "verify-rebase", "--"])
-    assert "--old-base" in audit and "--json" in audit and "--compose" not in audit
+    assert "--old-base" in audit and "--json" in audit and "--amend" not in audit
     escaped = _complete(shell, executable, ["lgit", "--", "rebase", "--"])
     assert "--onto" not in escaped

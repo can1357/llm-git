@@ -36,9 +36,8 @@ def _changelog(*entries: str) -> str:
 def _compose_args(repo: Path) -> Namespace:
     return Namespace(
         dir=str(repo),
-        compose_preview=False,
-        compose_max_commits=None,
-        compose_test_after_each=False,
+        preview=False,
+        max_commits=None,
         sign=False,
         signoff=False,
         debug_output=None,
@@ -332,7 +331,7 @@ def test_execute_compose_with_temp_index_applies_two_group_plan(
         return ["refactor: change a", "refactor: change b"]
 
     monkeypatch.setattr(compose, "_prepare_group_messages", prepared_messages)
-    args = Namespace(dir=str(empty_repo), compose_preview=False, sign=False, compose_test_after_each=False)
+    args = Namespace(dir=str(empty_repo), preview=False, sign=False)
     base_state = compose.capture_compose_base_state(empty_repo)
 
     hashes = asyncio.run(compose.execute_compose(snapshot, plan, CommitConfig(), args, base_state))
@@ -378,7 +377,7 @@ def test_execute_compose_failure_before_update_ref_preserves_real_index(
         ),
         dependency_order=(0,),
     )
-    args = Namespace(dir=str(empty_repo), compose_preview=False, sign=False, compose_test_after_each=False)
+    args = Namespace(dir=str(empty_repo), preview=False, sign=False)
     base_state = compose.capture_compose_base_state(empty_repo)
 
     with pytest.raises(ValidationFailure, match="unknown hunk id"):
@@ -426,7 +425,7 @@ def test_execute_compose_partial_round_keeps_uncovered_changes_staged(
         return ["refactor: changed a"]
 
     monkeypatch.setattr(compose, "_prepare_group_messages", prepared_messages)
-    args = Namespace(dir=str(empty_repo), compose_preview=False, sign=False, compose_test_after_each=False)
+    args = Namespace(dir=str(empty_repo), preview=False, sign=False)
     base_state = compose.capture_compose_base_state(empty_repo)
 
     hashes = asyncio.run(compose.execute_compose(snapshot, plan, CommitConfig(), args, base_state))
@@ -482,7 +481,7 @@ def test_execute_compose_partial_round_preserves_mid_run_staging(
         return ["refactor: changed a"]
 
     monkeypatch.setattr(compose, "_prepare_group_messages", prepared_messages)
-    args = Namespace(dir=str(empty_repo), compose_preview=False, sign=False, compose_test_after_each=False)
+    args = Namespace(dir=str(empty_repo), preview=False, sign=False)
     base_state = compose.capture_compose_base_state(empty_repo)
 
     hashes = asyncio.run(compose.execute_compose(snapshot, plan, CommitConfig(), args, base_state))
@@ -546,7 +545,7 @@ def test_compose_target_tree_excludes_changes_staged_after_invocation(
         return ["refactor: changed a and b"]
 
     monkeypatch.setattr(compose, "_prepare_group_messages", prepared_messages)
-    args = Namespace(dir=str(empty_repo), compose_preview=False, sign=False, compose_test_after_each=False)
+    args = Namespace(dir=str(empty_repo), preview=False, sign=False)
     base_state = compose.capture_compose_base_state(empty_repo)
 
     hashes = asyncio.run(compose.execute_compose(snapshot, plan, CommitConfig(), args, base_state))
@@ -585,7 +584,7 @@ def test_run_compose_mode_loops_until_staged_diff_empty(monkeypatch: pytest.Monk
     monkeypatch.setattr(compose.git, "write_real_index_tree", lambda *a, **k: "T0")
     monkeypatch.setattr(compose, "run_compose_round", fake_round)
     monkeypatch.setattr(compose.git, "get_compose_diff", fake_diff)
-    args = Namespace(dir=str(empty_repo), compose_preview=False)
+    args = Namespace(dir=str(empty_repo), preview=False)
 
     hashes = asyncio.run(compose.run_compose_mode(args, CommitConfig()))
 
@@ -608,7 +607,7 @@ def test_run_compose_mode_errors_when_a_round_makes_no_progress(
     monkeypatch.setattr(compose.git, "write_real_index_tree", lambda *a, **k: "T0")
     monkeypatch.setattr(compose, "run_compose_round", fake_round)
     monkeypatch.setattr(compose.git, "get_compose_diff", lambda *a, **k: "staged diff remains")
-    args = Namespace(dir=str(empty_repo), compose_preview=False)
+    args = Namespace(dir=str(empty_repo), preview=False)
 
     with pytest.raises(GitError, match="no progress"):
         asyncio.run(compose.run_compose_mode(args, CommitConfig()))

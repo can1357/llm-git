@@ -40,7 +40,7 @@ def lgit_run(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
         }
     )
     return subprocess.run(
-        [sys.executable, "-m", "lgit", "--dir", str(repo), *args],
+        [sys.executable, "-m", "lgit", *args, "--dir", str(repo)],
         cwd=PROJECT_ROOT,
         env=env,
         text=True,

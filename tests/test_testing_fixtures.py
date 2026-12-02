@@ -181,7 +181,7 @@ def test_test_runner_uses_fixture_inputs_without_network(tmp_path: Path, monkeyp
 def test_run_test_mode_lists_fixtures(tmp_path: Path, capsys) -> None:
     fixture = _fixture()
     fixture.save(tmp_path)
-    args = Namespace(fixtures_dir=tmp_path, test_list=True, test_add=None)
+    args = Namespace(fixtures_dir=tmp_path, list=True)
 
     summary = asyncio.run(run_test_mode(args, CommitConfig()))
     output = capsys.readouterr().out

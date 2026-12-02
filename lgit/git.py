@@ -337,8 +337,6 @@ def get_git_diff(
     elif mode_name == "unstaged":
         diff = _diff_with_retry(["diff"], dir, max_len)
         diff = _append_untracked_diff(diff, dir, _list_untracked_files(dir))
-    elif mode_name == "compose":
-        raise GitError("compose mode diff is handled by get_compose_diff")
     else:
         raise ValidationFailure(f"unknown mode: {mode!r}")
 
@@ -370,8 +368,6 @@ def get_git_stat(
     if mode_name == "unstaged":
         stat = run_git(["diff", "--stat"], cwd=dir).stdout
         return _append_untracked_stat(stat, dir, _list_untracked_files(dir))
-    if mode_name == "compose":
-        raise GitError("compose mode stat is handled by get_compose_stat")
     raise ValidationFailure(f"unknown mode: {mode!r}")
 
 
@@ -398,8 +394,6 @@ def get_git_numstat(
     if mode_name == "unstaged":
         numstat = run_git(["diff", "--numstat"], cwd=dir).stdout
         return _append_untracked_numstat(numstat, dir, _list_untracked_files(dir))
-    if mode_name == "compose":
-        raise GitError("compose mode does not produce numstat")
     raise ValidationFailure(f"unknown mode: {mode!r}")
 
 

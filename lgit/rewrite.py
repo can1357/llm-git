@@ -79,13 +79,13 @@ async def run_rewrite_mode(args: Any, config: CommitConfig) -> RewriteResult:
     """Regenerate commit messages and optionally rewrite history."""
 
     repo_dir = os.fspath(getattr(args, "dir", "."))
-    preview = _optional_int(getattr(args, "rewrite_preview", None))
-    dry_run = bool(getattr(args, "rewrite_dry_run", False) or getattr(args, "dry_run", False))
+    preview = _optional_int(getattr(args, "preview", None))
+    dry_run = bool(getattr(args, "dry_run", False))
 
     if not dry_run and preview is None and not check_working_tree_clean(repo_dir):
         raise ValidationFailure("Working directory not clean. Commit or stash changes first.", field="rewrite")
 
-    hashes = get_commit_list(getattr(args, "rewrite_start", None), repo_dir)
+    hashes = get_commit_list(getattr(args, "start", None), repo_dir)
     if preview is not None:
         hashes = hashes[:preview]
     commits = [get_commit_metadata(commit_hash, repo_dir) for commit_hash in hashes]
@@ -95,7 +95,7 @@ async def run_rewrite_mode(args: Any, config: CommitConfig) -> RewriteResult:
             RewriteConversion(
                 index=index,
                 commit_hash=commit.hash,
-                old_subject=_subject(commit.message, bool(getattr(args, "rewrite_hide_old_types", False))),
+                old_subject=_subject(commit.message, bool(getattr(args, "hide_old_types", False))),
                 new_subject="",
                 old_message=commit.message,
                 new_message=commit.message,
@@ -107,7 +107,7 @@ async def run_rewrite_mode(args: Any, config: CommitConfig) -> RewriteResult:
     rewrite_config = replace(config, exclude_old_message=True)
     messages = await generate_messages_parallel(commits, rewrite_config, args, repo_dir)
     failures = {failure.index: failure.error for failure in getattr(messages, "failures", ())}
-    hide_old_types = bool(getattr(args, "rewrite_hide_old_types", False))
+    hide_old_types = bool(getattr(args, "hide_old_types", False))
     conversions = tuple(
         RewriteConversion(
             index=index,
@@ -138,7 +138,7 @@ async def generate_messages_parallel(
 ) -> list[str]:
     """Generate replacement commit messages with bounded concurrency."""
 
-    limit = max(1, int(getattr(args, "rewrite_parallel", 10) or 10))
+    limit = max(1, int(getattr(args, "parallel", 10) or 10))
     semaphore = asyncio.Semaphore(limit)
     results: list[str] = [""] * len(commits)
     failures: list[_RewriteFailure | None] = [None] * len(commits)

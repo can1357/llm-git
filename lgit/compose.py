@@ -58,9 +58,8 @@ class _ComposeArgs(Protocol):
     """Command-line arguments read during compose planning and execution."""
 
     dir: str | os.PathLike[str]
-    compose_preview: bool
-    compose_max_commits: int | None
-    compose_test_after_each: bool
+    preview: bool
+    max_commits: int | None
     sign: bool
     signoff: bool
     debug_output: str | None
@@ -315,7 +314,7 @@ async def run_compose_mode(args: _ComposeArgs, config: CommitConfig) -> list[str
     while True:
         hashes = await run_compose_round(args, config, target_tree, round_number, weaver)
         all_hashes.extend(hashes)
-        if args.compose_preview:
+        if args.preview:
             break
         try:
             git.get_compose_diff(repo_dir, config, target_tree, exclude=exclude)
@@ -396,7 +395,7 @@ async def run_compose_round(
             [_observation_to_jsonable(item) for item in observations],
         )
 
-    max_commits = args.compose_max_commits or 32
+    max_commits = args.max_commits or 32
     model = config.analysis_model
     plan = _load_cached_plan(repo_dir, snapshot, max_commits, model)
     if plan is None:
@@ -414,8 +413,8 @@ async def run_compose_round(
 
     _print_executable_plan(snapshot, plan)
 
-    if args.compose_preview:
-        preview_message = f"{style.icons.SUCCESS} Preview complete (use --compose without --compose-preview to execute)"
+    if args.preview:
+        preview_message = f"{style.icons.SUCCESS} Preview complete (run lgit compose without --preview to execute)"
         print(f"\n{style.success(preview_message)}")
         return []
     return await execute_compose(snapshot, plan, config, args, base_state, weaver, judgments)
@@ -470,7 +469,7 @@ async def execute_compose(
     judgments: HunkJudgments = HunkJudgments.EMPTY,
 ) -> list[str]:
     """Create compose commits from a temp index, then checked-update the real ref."""
-    if args.compose_preview:
+    if args.preview:
         return []
 
     repo_dir = args.dir
@@ -530,8 +529,6 @@ async def execute_compose(
             commit_hash = git.commit_tree(tree, [parent_hash], message, repo_dir, sign=sign)
             parent_hash = commit_hash
             commit_hashes.append(commit_hash)
-            if args.compose_test_after_each:
-                raise GitError("--compose-test-after-each is incompatible with isolated compose execution")
 
     if not commit_hashes:
         return []

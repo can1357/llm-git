@@ -45,7 +45,7 @@ litellm --port 4000                                           # Local proxy (def
 git add .
 lgit                    # Analyze, update changelog, commit
 lgit --dry-run          # Preview without committing
-lgit --compose          # Split into multiple commits
+lgit compose           # Split into multiple commits
 ```
 
 ## Usage
@@ -82,10 +82,9 @@ lgit --breaking                     # Mark as breaking change
 Split staged changes into multiple logical commits:
 
 ```bash
-lgit --compose                      # Propose and create atomic commits
-lgit --compose --compose-preview    # Preview splits without committing
-lgit --compose --compose-max-commits 5
-lgit --compose --compose-test-after-each
+lgit compose                        # Propose and create atomic commits
+lgit compose --preview              # Preview splits without committing
+lgit compose --max-commits 5
 ```
 
 ### Format Mode
@@ -93,9 +92,9 @@ lgit --compose --compose-test-after-each
 Commit only the formatting-only part of pending changes (after running a formatter), without any LLM call:
 
 ```bash
-lgit --fmt                          # Commit as `style: reformatted N files`; other changes stay pending
-lgit --fmt --dry-run                # List the files (partial ones keep other changes) and the message
-lgit --fmt --dry-run --fmt-explain  # Explain skipped files without committing
+lgit fmt                            # Commit as `style: reformatted N files`; other changes stay pending
+lgit fmt --dry-run                  # List the files (partial ones keep other changes) and the message
+lgit fmt --dry-run --explain        # Explain skipped files without committing
 ```
 
 Format mode recognizes layout changes and selected formatter rewrites, including reordered import groups:
@@ -127,11 +126,11 @@ vendor/** -lgit-format
 Convert repository history to conventional commits:
 
 ```bash
-lgit --rewrite                      # Rewrite full history (creates backup)
-lgit --rewrite --rewrite-preview 10 # Preview first 10 commits
-lgit --rewrite --rewrite-dry-run    # Show all changes without applying
-lgit --rewrite --rewrite-start main~50  # Rewrite last 50 commits only
-lgit --rewrite --rewrite-parallel 20    # 20 concurrent API calls
+lgit rewrite                        # Rewrite full history (creates backup)
+lgit rewrite --preview 10           # Preview first 10 commits
+lgit rewrite --dry-run              # Show all changes without applying
+lgit rewrite --start main~50        # Rewrite last 50 commits only
+lgit rewrite --parallel 20          # 20 concurrent API calls
 ```
 
 ### Rebase
@@ -144,7 +143,7 @@ lgit rebase /path/to/checkout:main       # Use that checkout's committed tip, no
 lgit rebase origin/main --context "Keep the new public API; port local callers"
 ```
 
-`rebase`, `resolve` and `verify-rebase` are commands only in the first argument position. Put `--dir` and other options after the command. Use `lgit -- resolve ...` (or `lgit -- rebase ...`) to pass those words as commit-message context.
+`compose`, `rewrite`, `fmt`, `test`, `rebase`, `resolve` and `verify-rebase` are commands only in the first argument position. Put `--dir` and other options after the command. Use `lgit -- compose ...` (or `lgit -- rebase ...`) to pass those words as commit-message context.
 
 A destination can be a ref or a commit ID. Use an explicit `refs/heads/...` to select a local branch when a short name could select a configured upstream instead. A real run can fetch the selected tracking ref; dry-run uses cached refs without checking remote freshness. Dry-run shows the pinned range and pending workspace changes without replay, generators, checks, or model calls. `--onto` makes the positional ref the cutoff instead of the destination. Nothing is pushed.
 
@@ -205,7 +204,7 @@ Write detailed tracing spans and HTTP timing events to a JSONL file:
 
 ```bash
 lgit --trace-output /tmp/lgit-profile.jsonl --dry-run
-LLM_GIT_TRACE_FILE=/tmp/lgit-profile.jsonl lgit --compose
+LLM_GIT_TRACE_FILE=/tmp/lgit-profile.jsonl lgit compose
 ```
 
 Each span close event includes busy/idle timing from `tracing-subscriber`; API events also record TTFT, total response time, status, and response size.
