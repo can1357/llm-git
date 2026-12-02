@@ -877,6 +877,63 @@ def test_split_grab_bag_groups_partitions_unrelated_workstreams() -> None:
     )
 
 
+def _crate_snapshot(paths: Sequence[str]):
+    diff = "".join(
+        f"diff --git a/{path} b/{path}\nindex 1111111..2222222 100644\n--- a/{path}\n+++ b/{path}\n"
+        "@@ -1,1 +1,1 @@\n-old\n+new\n"
+        for path in paths
+    )
+    return build_compose_snapshot(diff, "")
+
+
+_CROSS_CRATE_FEATURE = (
+    "Cargo.lock",
+    "crates/cli/tests/data/typed_array_search.js",
+    "crates/jit/src/record/typed.rs",
+    "crates/objects/src/buffer.rs",
+    "crates/vm/src/buffers/typed_array.rs",
+    "docs/jit-ir.md",
+)
+
+
+def test_file_mode_plan_keeps_cross_crate_group_whole() -> None:
+    snapshot = _crate_snapshot(_CROSS_CRATE_FEATURE)
+    raw = {
+        "groups": [
+            {
+                "group_id": "G1",
+                "type": "feat",
+                "scope": "jit",
+                "file_ids": [file.file_id for file in snapshot.files],
+                "rationale": "typed-array search intrinsics",
+            }
+        ]
+    }
+
+    groups = compose._analyze_compose_intent_from_mapping(raw, snapshot, CommitConfig(), 32)
+
+    assert [(group.group_id, set(group.file_ids)) for group in groups] == [
+        ("G1", {file.file_id for file in snapshot.files})
+    ]
+
+
+def test_split_grab_bag_groups_keeps_rationale_off_test_only_partition() -> None:
+    snapshot = _crate_snapshot(_CROSS_CRATE_FEATURE)
+    group = ComposeIntentGroup(
+        "G1",
+        "feat",
+        Scope("jit"),
+        tuple(file.file_id for file in snapshot.files),
+        "typed-array search intrinsics",
+        (),
+    )
+
+    groups = compose._split_grab_bag_groups(snapshot, (group,), 32)
+
+    primary = next(item for item in groups if item.group_id == "G1")
+    assert [snapshot.file_by_id(file_id).path for file_id in primary.file_ids] == ["crates/jit/src/record/typed.rs"]
+
+
 def test_normalize_intent_plan_expands_area_targets() -> None:
     snapshot = _build_multi_area_snapshot()
     planning_index = compose._build_planning_index(snapshot)

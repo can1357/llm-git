@@ -65,7 +65,7 @@ class _ComposeArgs(Protocol):
     debug_output: str | None
 
 
-COMPOSE_PLAN_SCHEMA_VERSION = "v4"
+COMPOSE_PLAN_SCHEMA_VERSION = "v5"
 COMPOSE_MESSAGE_PARALLELISM = 8
 # Compose planning intentionally switches representation as snapshots grow:
 # small/medium snapshots preserve per-file detail, while large snapshots plan by
@@ -550,6 +550,9 @@ def _analyze_compose_intent_from_mapping(
     groups = [_intent_group_from_mapping(item, idx) for idx, item in enumerate(raw_groups, start=1)]
     planning_index = _build_planning_index(snapshot)
     normalized = _normalize_intent_plan(snapshot, planning_index, groups, config, max_commits)
+    if planning_index.mode is PlanningMode.FILE:
+        # The planner saw every file: a group spanning many crates is a cross-cutting change, not a bucket.
+        return normalized
     return _split_grab_bag_groups(snapshot, normalized, max_commits)
 
 
@@ -1382,12 +1385,14 @@ def _split_grab_bag_groups(
             )
         )
         group_tokens = set(_planning_text_tokens(group_text))
-        ranked_partitions: list[tuple[int, int, int]] = []
+        ranked_partitions: list[tuple[bool, int, int, int]] = []
         for position, (key, file_ids) in enumerate(partitions):
-            paths = [file.path for file_id in file_ids for file in [snapshot.file_by_id(file_id)] if file is not None]
-            tokens = set(_planning_text_tokens(" ".join((key, *paths))))
-            ranked_partitions.append((len(group_tokens & tokens), len(file_ids), -position))
-        _, _, negative_primary = max(ranked_partitions)
+            files = [file for file_id in file_ids if (file := snapshot.file_by_id(file_id)) is not None]
+            tokens = set(_planning_text_tokens(" ".join((key, *(file.path for file in files)))))
+            # Fixture paths echo the feature's name; the rationale belongs to the code, not its tests.
+            implementation = not all(_compose_file_category(file) == "test" for file in files)
+            ranked_partitions.append((implementation, len(group_tokens & tokens), len(file_ids), -position))
+        *_, negative_primary = max(ranked_partitions)
         primary = -negative_primary
         ordered_positions = [primary, *(position for position in range(len(partitions)) if position != primary)]
         generated: list[ComposeIntentGroup] = []

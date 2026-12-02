@@ -10,10 +10,8 @@ Return your groups in a markdown-like format where each group defines a standalo
 3. Groups are independent when possible; use dependencies for strict ordering
 4. Return no more than the requested maximum; use fewer only when the changes are genuinely atomic
 5. Assign every provided file or area ID to exactly one group
-7. Never split tests from the implementation they cover: put both in one group, and only emit a test-only group when the code under test is not part of this change
-8. Keep documentation, generated artifacts, and dependency manifests with the implementation they belong to unless they are an independent change
-9. Group by intent, not by file type, path adjacency, or broad labels such as "core", "tools", or "tests"
-7. Keep tests, documentation, generated artifacts, and dependency manifests with the implementation they belong to unless they are an independent change
+6. Never split tests from the implementation they cover: put both in one group, and only emit a test-only group when the code under test is not part of this change
+7. Keep documentation, generated artifacts, and dependency manifests with the implementation they belong to unless they are an independent change
 8. Group by intent, not by file type, path adjacency, or broad labels such as "core", "tools", or "tests"
 
 Format rules:
