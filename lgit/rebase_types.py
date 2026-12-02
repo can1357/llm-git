@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import tempfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, NoReturn
 
-from . import git
 from .errors import LgitError
-
-_PINNED_OBJECT_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_NO_REPLACE_OBJECTS": "1"}
+from .rebase_workspace_git import object_reader, one
 
 
 class RebasePaused(LgitError):
@@ -96,7 +96,7 @@ class Stop:
     _blobs: dict[str, bytes] = field(init=False, default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        head = self.live.head if self.live is not None else git.get_head_hash(self.work)
+        head = self.live.head if self.live is not None else one(self.work, "rev-parse", "HEAD")
         object.__setattr__(self, "head", head)
         digest = hashlib.sha256()
         for key in (self.plan.source, self.plan.cut, self.plan.target, self.phase, self.original or "", head):
@@ -120,24 +120,9 @@ class Stop:
         oids = dict.fromkeys(s.oid for s in stages if s and s.mode != "160000" and s.oid not in self._blobs)
         if not oids:
             return
-        raw = git.run_git_bytes(
-            ["cat-file", "--batch"],
-            cwd=self.work,
-            env=_PINNED_OBJECT_ENV,
-            input_bytes="".join(f"{oid}\n" for oid in oids).encode("ascii"),
-        ).stdout
-        pos = 0
-        for oid in oids:
-            end = raw.find(b"\n", pos)
-            fields = raw[pos:end].split(b" ")
-            if end < 0 or len(fields) != 3 or fields[:2] != [oid.encode("ascii"), b"blob"] or not fields[2].isdigit():
-                raise LgitError(f"expected a blob at {oid}")
-            pos = end + 1
-            end = pos + int(fields[2])
-            if raw[end : end + 1] != b"\n":
-                raise LgitError(f"incomplete Git blob {oid}")
-            self._blobs[oid] = raw[pos:end]
-            pos = end + 1
+        with object_reader(self.work, "blob") as read:
+            for oid in oids:
+                self._blobs[oid] = read(oid)
 
     def blob(self, stage: Stage) -> bytes:
         """Return a stage's stored bytes; gitlinks do not contain file content."""
@@ -148,22 +133,38 @@ class Stop:
         return self._blobs[stage.oid]
 
 
-def blob_sizes(work: Path, oids: Sequence[str]) -> dict[str, int]:
-    """Query size without loading contents; callers supply pinned Git object IDs, not ref expressions."""
-    if not oids:
-        return {}
-    raw = git.run_git_bytes(
-        ["cat-file", "--batch-check"],
-        cwd=work,
-        env=_PINNED_OBJECT_ENV,
-        input_bytes=("\n".join(oids) + "\n").encode("ascii"),
-    ).stdout
-    sizes = {}
-    for line in raw.splitlines():
-        fields = line.split()
-        if len(fields) == 3 and fields[1] == b"blob" and fields[2].isdigit():
-            sizes[fields[0].decode("ascii")] = int(fields[2])
-    return sizes
+def _unique_keys(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _non_finite(value: str) -> NoReturn:
+    raise ValueError(f"non-finite JSON value {value}")
+
+
+def _finite_float(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result):
+        _non_finite(value)
+    return result
+
+
+def parse_json(raw: bytes | str, *, finite: bool = True) -> Any:
+    """Parse JSON with unambiguous keys and no NaN/Infinity tokens; raise ValueError otherwise.
+
+    `finite=False` accepts an out-of-range literal such as 1e999 (as infinity): it is
+    valid JSON grammar in a user's file, but never in a record lgit or a producer emits.
+    """
+    return json.loads(
+        raw,
+        object_pairs_hook=_unique_keys,
+        parse_constant=_non_finite,
+        parse_float=_finite_float if finite else float,
+    )
 
 
 def write_json(path: Path, value: object) -> None:

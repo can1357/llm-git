@@ -23,8 +23,8 @@ from typing import TYPE_CHECKING, Any
 from .errors import GitError, LgitError
 from .git import GitBytesResult
 from .rebase_plan import NativeReceipt, native_action, native_candidates, native_git_env, ordinary_index_entries
-from .rebase_types import Resolution, Stage, Stop, write_json
-from .rebase_workspace_git import blob_sizes, read_attrs
+from .rebase_types import Resolution, Stage, Stop, parse_json, write_json
+from .rebase_workspace_git import object_sizes, read_attrs, read_objects
 
 if TYPE_CHECKING:
     from .config import CommitConfig, RebaseCheck
@@ -225,29 +225,6 @@ def _entries(work: Path, tree: str | None, paths: Iterable[bytes]) -> dict[bytes
     return entries
 
 
-def _blobs(work: Path, oids: Iterable[str]) -> dict[str, bytes]:
-    wanted = tuple(dict.fromkeys(oids))
-    if not wanted:
-        return {}
-    output = _git(work, "cat-file", "--batch", input_bytes=("\n".join(wanted) + "\n").encode()).stdout
-    cursor = 0
-    result = {}
-    for oid in wanted:
-        end = output.find(b"\n", cursor)
-        fields = output[cursor:end].split()
-        if end < 0 or len(fields) != 3 or fields[:2] != [oid.encode(), b"blob"] or not fields[2].isdigit():
-            raise GitError(f"Cannot read pinned verification blob {oid}")
-        cursor = end + 1
-        end = cursor + int(fields[2])
-        if output[end : end + 1] != b"\n":
-            raise GitError(f"Incomplete pinned verification blob {oid}")
-        result[oid] = output[cursor:end]
-        cursor = end + 1
-    if cursor != len(output):
-        raise GitError("Unexpected trailing data while reading pinned verification blobs")
-    return result
-
-
 def _ancestors(path: bytes, names: Iterable[bytes]) -> Iterable[bytes]:
     yield from names
     for match in re.finditer(b"/", path):
@@ -342,26 +319,13 @@ def original_resolution(stop: Stop, c: Conflict) -> Resolution | None:
     )
 
 
-def _unambiguous_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in items:
-        if key in result:
-            raise ValueError(f"duplicate JSON key {key!r}")
-        result[key] = value
-    return result
-
-
-def _not_json(value: str) -> Any:
-    raise ValueError(f"{value} is not a JSON value")
-
-
 def validate_scoped_syntax(path: bytes, data: bytes) -> str | None:
     """Return a diagnostic for invalid supported syntax; unknown files aren't attested."""
     name = path.rsplit(b"/", 1)[-1]
     ext = os.path.splitext(name)[1].lower()
     try:
         if ext == b".json":
-            parsed = json.loads(data, object_pairs_hook=_unambiguous_object, parse_constant=_not_json)
+            parsed = parse_json(data, finite=False)
             if name in _MANIFESTS and not isinstance(parsed, dict):
                 return "package manifest is not a JSON object"
             if name == b"package.json":
@@ -406,7 +370,7 @@ def _manifests(
             return f"Affected manifest {_name(path)} is not an ordinary file"
         manifests[path] = (path.rsplit(b"/", 1)[-1], stage.oid)
     missing = {key for key in manifests.values() if key not in proofs}
-    blobs = _blobs(work, (oid for _, oid in missing))
+    blobs = read_objects(work, "blob", (oid for _, oid in missing))
     for name, oid in missing:
         proofs[name, oid] = validate_scoped_syntax(name, blobs[oid])
     for path, key in manifests.items():
@@ -449,7 +413,7 @@ def _regular_merge(
         return _NO_PROOF
     if len({base.mode, left.mode, right.mode}) != 1 or base.mode not in _REGULAR:
         return _NO_PROOF
-    blobs = proven_blobs if proven_blobs is not None else _blobs(work, (base.oid, left.oid, right.oid))
+    blobs = proven_blobs if proven_blobs is not None else read_objects(work, "blob", (base.oid, left.oid, right.oid))
     ancestor, current, incoming = (blobs[entry.oid] for entry in (base, left, right))
     if changelog:
         from .rebase_drivers import merge_changelog
@@ -481,7 +445,8 @@ def _matches(
             and (
                 actual.oid == expected.oid
                 if expected.data is None
-                else (blobs if blobs is not None else _blobs(work, (actual.oid,)))[actual.oid] == expected.data
+                else (blobs if blobs is not None else read_objects(work, "blob", (actual.oid,)))[actual.oid]
+                == expected.data
             )
         )
     return actual == expected
@@ -690,14 +655,12 @@ def _object_pick_inputs(
     }
     missing = wanted - blob_proofs.keys()
     if missing:
-        sizes = blob_sizes(work, missing)
-        if sizes.keys() != missing:
-            raise GitError("Cannot stat all pinned object replay blobs")
+        sizes = object_sizes(work, "blob", missing)
         if max(sizes.values()) > _MAX_OBJECT_PROOF_BLOB or (
             sum(sizes.values()) + sum(map(len, blob_proofs.values())) > _MAX_OBJECT_PROOF_BYTES
         ):
             return "Object replay text proof exceeds the blob budget", set(), {}
-        contents = _blobs(work, missing)
+        contents = read_objects(work, "blob", missing)
         if any(len(data) != sizes[oid] for oid, data in contents.items()):
             raise GitError("Pinned object replay blob size changed during verification")
         blob_proofs.update(contents)
@@ -1287,7 +1250,7 @@ def _prove_structural(
         ):
             return None
         inputs[path] = base, current, incoming, result
-    blobs = _blobs(work, (entry.oid for sides in inputs.values() for entry in sides))
+    blobs = read_objects(work, "blob", (entry.oid for sides in inputs.values() for entry in sides))
     receipts = {}
     for edit in pick.resolutions:
         path = edit.path
@@ -1588,7 +1551,7 @@ def _verify_checkpoint(
             checked = _entries(
                 work, tree, (path for path, proof in evidence.items() if proof.choices and path in audited)
             )
-            contents = _blobs(work, (stage.oid for stage in checked.values() if stage.mode in _REGULAR))
+            contents = read_objects(work, "blob", (stage.oid for stage in checked.values() if stage.mode in _REGULAR))
             failures = {
                 path
                 for path, stage in checked.items()
@@ -1703,7 +1666,7 @@ def _valid_oid(value: Any, size: int) -> bool:
 def _object_json(file: Path) -> dict[str, Any]:
     if file.is_symlink():
         raise GitError(f"Unexpected symlink in object replay attestation: {file.name}")
-    value = json.loads(file.read_bytes(), object_pairs_hook=_unambiguous_object)
+    value = parse_json(file.read_bytes())
     if not isinstance(value, dict):
         raise GitError(f"Malformed object replay attestation: {file.name}")
     return value

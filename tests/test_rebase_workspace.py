@@ -13,7 +13,7 @@ import pytest
 from lgit import rebase_workspace as workspace
 from lgit import rebase_workspace_git as workspace_git
 from lgit.config import CommitConfig
-from lgit.errors import LgitError
+from lgit.errors import GitError, LgitError
 from lgit.rebase_types import Plan
 
 
@@ -1360,3 +1360,17 @@ def test_external_commit_remains_available_without_source_object_store(
     _finish(work, state)
     assert _git(work, "show", f"{target}:remote") == b"external-only data\n"
     assert _head(root) == source
+
+
+def test_object_sizes_refuses_missing_mistyped_or_expression_objects(repo: tuple[Path, Path]) -> None:
+    root, _ = repo
+    (root / "a.txt").write_bytes(b"abc")
+    commit = _commit(root, "one")
+    blob = _git(root, "rev-parse", "HEAD:a.txt").decode().strip()
+    assert workspace_git.object_sizes(root, "blob", [blob, blob]) == {blob: 3}
+    assert workspace_git.object_sizes(root, "commit", [commit]).keys() == {commit}
+    for oid in ("0" * len(blob), commit, "HEAD:a.txt"):
+        with pytest.raises(GitError, match="unavailable"):
+            workspace_git.object_sizes(root, "blob", [blob, oid])
+    with pytest.raises(GitError, match="unavailable"):
+        workspace_git.object_sizes(root, "commit", [blob])

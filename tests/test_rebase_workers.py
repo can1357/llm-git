@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from base64 import b64encode
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -19,8 +20,8 @@ from lgit.rebase_oracle import Evidence, Ledger, ProtocolError, check_rulings, p
 from lgit.rebase_producers import RecordCollision, RecordValue
 from lgit.rebase_regions import checkpoint_regions
 from lgit.rebase_reorder import ReorderEvidence, collect_reorder_evidence
-from lgit.rebase_types import Conflict, Plan, Stage, Stop
-from lgit.rebase_workers import EditUnit, TextFilePacket, resolve_records, resolve_workers
+from lgit.rebase_types import Conflict, Plan, Resolution, Stage, Stop
+from lgit.rebase_workers import EditUnit, TextFilePacket, _verify_reply_watchers, resolve_records, resolve_workers
 
 
 def _git(root: Path, *args: str, check: bool = True) -> git.GitResult:
@@ -1162,3 +1163,31 @@ def test_empty_work_has_no_cache_client_or_judge(tmp_path: Path, monkeypatch: py
     assert asyncio.run(resolve_workers(stop, [], config, intent="")) == ([], None)
     assert asyncio.run(resolve_records(stop, [], config, intent="")) == ({}, None)
     assert not (stop.state_dir / "rebase-dossier.json").exists()
+
+
+def test_reply_watchers_hold_a_confirmed_endpoint_exactly_like_the_committed_check(tmp_path: Path) -> None:
+    stop, _ = _fixture(tmp_path)
+    assert stop.original is not None
+    fid = path_id(b"a.txt")
+    endpoint = _content("confirmed endpoint", "incoming tail").encode()
+    drifted = _content("drifted endpoint", "incoming tail").encode()
+    rule = {
+        "id": "endpoint-rule",
+        "key": "endpoint",
+        "contract": "Keep the confirmed endpoint",
+        "original": stop.original,
+        "scope": [fid],
+        "paths": {fid: b64encode(b"a.txt").decode()},
+        "watchers": [{"file_id": fid, "op": "present", "from_action": stop.original}],
+        "endpoint_entries": {fid: {"mode": "100644", "oid": git.hash_blob(endpoint, stop.work)}},
+    }
+    Ledger(stop.state_dir).append({"identity": "endpoint", "rules": [rule]})
+    (stop.state_dir / "rebase-dossier.json").write_text(json.dumps({"action_index": list(stop.plan.commits)}))
+    # A present but different file satisfies the watcher's op; only the exact endpoint entry holds.
+    with pytest.raises(ProtocolError, match="endpoint-rule"):
+        _verify_reply_watchers(stop, Resolution(b"a.txt", "100644", drifted), [rule])
+    _verify_reply_watchers(stop, Resolution(b"a.txt", "100644", endpoint), [rule])
+    for data, failures in ((drifted, 1), (endpoint, 0)):
+        (stop.work / "a.txt").write_bytes(data)
+        candidate = _commit(stop.work, "candidate")
+        assert len(check_rulings(stop.work, stop.state_dir, stop.original, candidate)) == failures

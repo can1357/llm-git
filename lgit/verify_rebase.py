@@ -17,9 +17,9 @@ from tempfile import TemporaryDirectory
 from .errors import GitError, LgitError
 from .rebase_journal import Transaction, transactions
 from .rebase_plan import native_git_env
-from .rebase_types import Stage, blob_sizes
-from .rebase_verify import _blobs, _diff, _entries, _name, object_candidates
-from .rebase_workspace_git import read_attrs
+from .rebase_types import Stage
+from .rebase_verify import _diff, _entries, _name, object_candidates
+from .rebase_workspace_git import object_sizes, read_attrs, read_objects
 
 _SCOPE = "Pinned commit graph and per-commit tree replay; no worktree, index, or semantic conflict attestation."
 _OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -644,7 +644,7 @@ def _compare(report: _Report, replay: _Replay, a: _Commit, b: _Commit, expected:
             and wanted.mode == actual.mode
             and wanted.mode in {"100644", "100755"}
         ):
-            blobs = _blobs(root, (wanted.oid, actual.oid))
+            blobs = read_objects(root, "blob", (wanted.oid, actual.oid))
             if _ordered_only(blobs[wanted.oid], blobs[actual.oid]):
                 order_only.add(path)
                 continue
@@ -668,14 +668,14 @@ def _compare(report: _Report, replay: _Replay, a: _Commit, b: _Commit, expected:
             policies = []  # No pinned attribute evidence on older Git.
         if policies:
             actual_entries = _entries(root, b.tree, inputs)
-            sizes = blob_sizes(root, list(dict.fromkeys(s.oid for sides in inputs.values() for s in sides.values())))
+            sizes = object_sizes(root, "blob", (s.oid for sides in inputs.values() for s in sides.values()))
             for path, sides in inputs.items():
-                if any(sizes.get(s.oid, 1 << 21) > 1 << 20 for s in sides.values()):
+                if any(sizes[s.oid] > 1 << 20 for s in sides.values()):
                     continue
                 policy = policies[0][path]
                 if any(p.get(path) != policy for p in policies[1:]):
                     continue
-                blobs = _blobs(root, (s.oid for s in sides.values()))
+                blobs = read_objects(root, "blob", (s.oid for s in sides.values()))
                 proved = structural_merge(path, blobs[sides[1].oid], blobs[sides[2].oid], blobs[sides[3].oid], policy)
                 if proved is None:
                     continue
@@ -692,9 +692,9 @@ def _compare(report: _Report, replay: _Replay, a: _Commit, b: _Commit, expected:
                         continue
                     if (
                         driver == "changelog"
-                        and blob_sizes(root, [actual_entry.oid]).get(actual_entry.oid, 1 << 21) <= 1 << 20
+                        and object_sizes(root, "blob", [actual_entry.oid])[actual_entry.oid] <= 1 << 20
                     ):
-                        actual_contents = _blobs(root, (actual_entry.oid,))[actual_entry.oid]
+                        actual_contents = read_objects(root, "blob", (actual_entry.oid,))[actual_entry.oid]
                         if _ordered_only(wanted_contents, actual_contents):
                             order_only.add(path)
                             continue

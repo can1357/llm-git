@@ -26,20 +26,21 @@ from .rebase_oracle import (
     ProtocolError,
     _model_response,
     _native_choices,
+    action_positions,
     adjudicate,
     as_text,
     canonical,
     digest,
     display,
     fields,
-    object_sizes,
     path_id,
+    proposed_entries,
     read_git,
     safe_path,
     saved_question,
     string,
     watcher_active,
-    watcher_ok,
+    watcher_failures,
 )
 from .rebase_regions import (
     INSERTION_ORDERS,
@@ -51,6 +52,7 @@ from .rebase_regions import (
     projects_dependency,
 )
 from .rebase_types import Conflict, Resolution, Stage, Stop, write_json
+from .rebase_workspace_git import object_sizes
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -811,20 +813,14 @@ def _verify_migration(stop: Stop, file: TextFilePacket, resolution: Resolution) 
 
 
 def _verify_reply_watchers(stop: Stop, resolution: Resolution, rules: Sequence[dict[str, Any]]) -> None:
-    fid = path_id(resolution.path)
-    order = {oid: i for i, oid in enumerate(stop.plan.order or stop.plan.commits)}
-    for rule in rules:
-        for watch in rule["watchers"]:
-            if watch["file_id"] != fid or not watcher_active(watch, stop.original, order):
-                continue
-            data = resolution.data
-            if resolution.oid is not None and watch["op"] not in ("present", "missing"):
-                assert resolution.mode is not None
-                data = stop.blob(Stage(resolution.mode, resolution.oid))
-            if not watcher_ok(watch, resolution.mode is not None, data):
-                raise ProtocolError(
-                    f"candidate failed required ruling watcher {rule['id']} for {display(resolution.path)}"
-                )
+    entries, contents = proposed_entries(stop, (resolution,))
+    failures = watcher_failures(
+        stop.work, stop.state_dir, rules, stop.original, lambda _: entries, only={resolution.path}, contents=contents
+    )
+    if failures:
+        raise ProtocolError(
+            f"candidate failed required ruling watcher {failures[0][0]['id']} for {display(resolution.path)}"
+        )
 
 
 def _read_proposals(path: Path, key: str, units: dict[str, EditUnit], siblings: dict[str, Any]) -> Proposals:
@@ -1047,12 +1043,14 @@ async def _dispatch(
     if not active and (question := _reorder_question(group, siblings)):
         return WorkerAnswer(group, questions=(question,))
     active_ids = {rule["id"] for rule in active}
-    order = {oid: i for i, oid in enumerate(stop.plan.order or stop.plan.commits)}
+    positions = action_positions(stop.state_dir, watcher_rules)
     guards = tuple(
         rule
         for rule in watcher_rules
         if rule["id"] not in active_ids
-        and any(watch["file_id"] in fids and watcher_active(watch, stop.original, order) for watch in rule["watchers"])
+        and any(
+            watch["file_id"] in fids and watcher_active(watch, stop.original, positions) for watch in rule["watchers"]
+        )
     )
     try:
         by_file = {file.fid: _units(file, active) for file in group}
@@ -1392,8 +1390,8 @@ async def resolve_workers(
         return [], "Rebase worker received duplicate or unsafe conflict paths"
     try:
         stages = [s for c in ordered for s in _stages(c) if s and s.mode in REGULAR]
-        sizes = object_sizes(stop.work, list(dict.fromkeys(stage.oid for stage in stages)))
-        stop.prefetch(stage for stage in stages if sizes.get(stage.oid, MAX_SCOPED_BLOB + 1) <= MAX_SCOPED_BLOB)
+        sizes = object_sizes(stop.work, "blob", (stage.oid for stage in stages))
+        stop.prefetch(stage for stage in stages if sizes[stage.oid] <= MAX_SCOPED_BLOB)
         evidence = Evidence.gather(stop, [conflict.path for conflict in ordered])
         files = []
         rejected: dict[bytes, str] = {}
@@ -1402,8 +1400,8 @@ async def resolve_workers(
                 for stage in (stage for stage in _stages(conflict) if stage):
                     if stage.mode not in REGULAR:
                         raise ProtocolError("requires a manual file-kind resolution")
-                    if sizes.get(stage.oid, MAX_SCOPED_BLOB + 1) > MAX_SCOPED_BLOB:
-                        raise ProtocolError("conflict blob is missing or exceeds bounded text evidence")
+                    if sizes[stage.oid] > MAX_SCOPED_BLOB:
+                        raise ProtocolError("conflict blob exceeds bounded text evidence")
                 migration = reorder_evidence.get(conflict.path) if stop.plan.pure_reorder and reorder_evidence else None
                 files.append(_file_packet(stop, conflict, evidence, migration))
             except ProtocolError as exc:

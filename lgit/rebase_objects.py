@@ -11,16 +11,17 @@ from pathlib import Path
 
 from .errors import GitError, LgitError
 from .rebase_drivers import structural_merge
-from .rebase_plan import _git, native_git_env
+from .rebase_plan import native_git, native_git_env
 from .rebase_types import Plan, Resolution, Stage
 from .rebase_workspace import WorkspaceBlocked
 from .rebase_workspace_git import (
     Entry,
     PathAttrs,
-    blob_sizes,
     git,
     object_reader,
+    object_sizes,
     read_attrs,
+    read_objects,
     store_bytes,
     tree_entries,
     write_tree,
@@ -93,29 +94,16 @@ def _only_signature_headers(rows: list[bytes]) -> bool:
     return True
 
 
-def _read_commits(work: Path, oids: Iterable[str], env: dict[str, str]) -> dict[str, _Commit]:
-    wanted = tuple(dict.fromkeys(oids))
-    for oid in wanted:
-        _oid(oid.encode())
-    data = _git(work, "cat-file", "--batch", env=env, data="".join(f"{oid}\n" for oid in wanted).encode()).stdout
+def _read_commits(work: Path, oids: Iterable[str]) -> dict[str, _Commit]:
     result = {}
-    position = 0
-    for oid in wanted:
-        end = data.find(b"\n", position)
-        header = data[position:end].split()
-        if end == -1 or len(header) != 3 or header[:2] != [oid.encode(), b"commit"] or not header[2].isdigit():
-            raise GitError(f"pinned commit {oid} is unavailable during object replay")
-        position = end + 1 + int(header[2])
-        if data[position : position + 1] != b"\n":
-            raise GitError(f"incomplete pinned commit {oid} during object replay")
-        # An unsupported but well-formed extra header such as encoding is
-        # different from a missing object or malformed tree/parent linkage.
-        size = header[2]
-        hasher = hashlib.new("sha1" if len(oid) == 40 else "sha256", b"commit " + size + b"\0")
-        hasher.update(memoryview(data)[end + 1 : position])
+    for oid, raw in read_objects(work, "commit", oids).items():
+        hasher = hashlib.new("sha1" if len(oid) == 40 else "sha256", f"commit {len(raw)}\0".encode("ascii"))
+        hasher.update(raw)
         if hasher.hexdigest() != oid:
             raise GitError(f"pinned commit {oid} does not match its object ID")
-        headers, sep, message = data[end + 1 : position].partition(b"\n\n")
+        # An unsupported but well-formed extra header such as encoding is
+        # different from a missing object or malformed tree/parent linkage.
+        headers, sep, message = raw.partition(b"\n\n")
         rows = headers.split(b"\n")
         if not sep or not rows[0].startswith(b"tree "):
             raise GitError(f"invalid raw pinned commit {oid}")
@@ -136,9 +124,6 @@ def _read_commits(work: Path, oids: Iterable[str], env: dict[str, str]) -> dict[
             and _utf8(message)
         )
         result[oid] = _Commit(tree, parents, author, message, supported, len(metadata) > 2)
-        position += 1
-    if position != len(data):
-        raise GitError("unexpected trailing raw commit data during object replay")
     return result
 
 
@@ -146,7 +131,7 @@ def verify_commit_metadata(work: Path, pairs: tuple[tuple[str, str], ...]) -> bo
     """Verify exact original author/message and that rewritten picks dropped old signatures."""
     if not pairs:
         return True
-    commits = _read_commits(work, (oid for pair in pairs for oid in pair), native_git_env(private=True))
+    commits = _read_commits(work, (oid for pair in pairs for oid in pair))
     for original, candidate in pairs:
         a, b = commits[original], commits[candidate]
         if (
@@ -172,7 +157,7 @@ def _cfg_allowed(work: Path, env: dict[str, str]) -> bool:
             b"extensions.compatobjectformat",
         ):
             return False
-    sign = _git(work, "config", "--type=bool", "--get", "commit.gpgsign", env=env, check=False)
+    sign = native_git(work, "config", "--type=bool", "--get", "commit.gpgsign", env=env, check=False)
     if sign.returncode not in (0, 1):
         raise GitError("cannot read the private replay signing policy")
     return sign.stdout != b"true\n"
@@ -256,7 +241,7 @@ def _merge_output(raw: bytes, length: int) -> tuple[str, dict[bytes, dict[int, S
 def _changed_paths(work: Path, commits: tuple[str, ...], env: dict[str, str]) -> dict[str, dict[bytes, bytes]] | None:
     if not commits:
         return {}
-    changes = _git(
+    changes = native_git(
         work,
         "diff-tree",
         "--stdin",
@@ -303,7 +288,7 @@ def _transfer_entries(
     selected = paths | parents
     if len(selected) > 64 or sum(map(len, selected)) >= 32_768:
         return None
-    raw = _git(
+    raw = native_git(
         work, "--literal-pathspecs", "ls-tree", "-t", "-z", tree, "--", *map(os.fsdecode, sorted(selected)), env=env
     ).stdout
     entries: dict[bytes, Entry | None] = dict.fromkeys(paths)
@@ -360,13 +345,13 @@ class ObjectReplay:
         env = native_git_env(private=True)
         if not _cfg_allowed(work, env):
             return None
-        algorithm = _git(work, "rev-parse", "--show-object-format", env=env).stdout
+        algorithm = native_git(work, "rev-parse", "--show-object-format", env=env).stdout
         if algorithm not in (b"sha1\n", b"sha256\n"):
             return None
         if len(plan.source) != (40 if algorithm == b"sha1\n" else 64):
             raise GitError("pinned object IDs do not match the private checkout format")
         env["GIT_INDEX_FILE"] = os.fspath(scratch / "merge-index")
-        commits = _read_commits(work, (*plan.commits, plan.target, plan.cut), env)
+        commits = _read_commits(work, (*plan.commits, plan.target, plan.cut))
         previous = None
         for oid in plan.commits:
             commit = commits[oid]
@@ -382,7 +367,7 @@ class ObjectReplay:
         if not replay._ancestor(first_parent, plan.cut) or replay._ancestor(plan.commits[0], plan.target):
             return None
         if first_parent not in commits:
-            commits.update(_read_commits(work, (first_parent,), env))
+            commits.update(_read_commits(work, (first_parent,)))
         nonempty = tuple(oid for oid in plan.commits if commits[oid].tree != commits[commits[oid].parents[0]].tree)
         paths = _changed_paths(work, nonempty, env)
         if paths is None:
@@ -391,13 +376,13 @@ class ObjectReplay:
         # A tree-backed attr lookup would read a symlink as a blob, unlike a
         # checkout. The mapped-parent chain starts at the target; no pick may
         # introduce a differently-cased or nonregular control.
-        listing = _git(work, "ls-tree", "-r", "-t", "-z", plan.target, env=env).stdout
+        listing = native_git(work, "ls-tree", "-r", "-t", "-z", plan.target, env=env).stdout
         for row in listing.rstrip(b"\0").split(b"\0") if listing else ():
             meta, path = row.split(b"\t", 1)
             mode = meta.split(b" ", 1)[0]
             if mode == b"160000" or (_control(path) and not _normal_control(path, mode)):
                 return None
-        ident = _git(work, "var", "GIT_COMMITTER_IDENT", env=env, check=False)
+        ident = native_git(work, "var", "GIT_COMMITTER_IDENT", env=env, check=False)
         if ident.returncode or not _ident_valid(ident.stdout.removesuffix(b"\n")):
             return None
         return replay
@@ -405,7 +390,7 @@ class ObjectReplay:
     def _ancestor(self, older: str, younger: str) -> bool:
         if older == younger:
             return True
-        result = _git(self.work, "merge-base", "--is-ancestor", older, younger, env=self._env, check=False)
+        result = native_git(self.work, "merge-base", "--is-ancestor", older, younger, env=self._env, check=False)
         if result.returncode not in (0, 1):
             raise GitError(result.stderr.decode(errors="replace").strip() or "cannot prove object replay ancestry")
         return result.returncode == 0
@@ -445,7 +430,9 @@ class ObjectReplay:
         origins = dict.fromkeys((self.plan.cut, self.plan.source, self.plan.target, original, original_parent, tree))
         if any(read_attrs(self.work, paths, source=ref) != attrs for ref in origins if ref != parent):
             return None
-        sizes = blob_sizes(self.work, (stage.oid for entries in stages.values() for stage in entries.values()))
+        sizes = object_sizes(
+            self.work, "blob", (stage.oid for entries in stages.values() for stage in entries.values())
+        )
         if any(size > _MAX_BLOB for size in sizes.values()):
             return None
         edits = {}
@@ -531,7 +518,7 @@ class ObjectReplay:
                     )
                     if transfers is None:
                         return None
-                merged = _git(
+                merged = native_git(
                     self.work,
                     "merge-tree",
                     "--write-tree",
@@ -588,7 +575,7 @@ class ObjectReplay:
         if pick.parent == pick.original_parent and tree == original.tree:
             oid = pick.original
         else:
-            ident = _git(self.work, "var", "GIT_COMMITTER_IDENT", env=self._env).stdout.removesuffix(b"\n")
+            ident = native_git(self.work, "var", "GIT_COMMITTER_IDENT", env=self._env).stdout.removesuffix(b"\n")
             if not _ident_valid(ident):
                 raise GitError("the private object replay committer is no longer usable")
             data = b"".join(
@@ -601,7 +588,7 @@ class ObjectReplay:
                     original.message,
                 )
             )
-            raw = _git(self.work, "hash-object", "-t", "commit", "-w", "--stdin", env=self._env, data=data).stdout
+            raw = native_git(self.work, "hash-object", "-t", "commit", "-w", "--stdin", env=self._env, data=data).stdout
             oid = _oid(raw.removesuffix(b"\n"), length=len(pick.original))
             self._commits[oid] = _Commit(tree, (pick.parent,), original.author, original.message, True)
         self._index += 1

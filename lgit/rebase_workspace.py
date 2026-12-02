@@ -31,7 +31,6 @@ from .rebase_workspace_git import (
     Entry,
     IndexStat,
     PathAttrs,
-    blob_sizes,
     capture_paths,
     checkout_initial,
     git,
@@ -44,6 +43,7 @@ from .rebase_workspace_git import (
     install_stages,
     merge_trees,
     object_reader,
+    object_sizes,
     one,
     path_stamp,
     present_objects,
@@ -741,7 +741,7 @@ def _capture(
                 if baseline is None
                 else set()
             )
-            sizes = blob_sizes(root, (index[path][1] for path in size_paths | protected_reads.keys()))
+            sizes = object_sizes(root, "blob", (index[path][1] for path in size_paths | protected_reads.keys()))
             pointers = {}
             pointer_oids = {
                 index[path][1]
@@ -1091,7 +1091,7 @@ def _check_lfs_endpoints(
 ) -> None:
     left = tree_entries(work, before, paths=paths)
     right = tree_entries(work, after, paths=paths)
-    sizes = blob_sizes(work, (entry[1] for tree in (left, right) for entry in tree.values()))
+    sizes = object_sizes(work, "blob", (entry[1] for tree in (left, right) for entry in tree.values()))
     pointers: dict[str, bool] = {}
     with object_reader(work, "blob") as read:
         for path in sorted(paths):
@@ -1665,7 +1665,7 @@ def _matches_files(
             profiles[a] = text_policy(a, config)
         if (rule := profiles[a]) is not None:
             rules[path] = rule
-    sizes = blob_sizes(objects, (tracked[path][1] for path in rules.keys() - candidates))
+    sizes = object_sizes(objects, "blob", (tracked[path][1] for path in rules.keys() - candidates))
     candidates.update(
         path
         for path, rule in rules.items()

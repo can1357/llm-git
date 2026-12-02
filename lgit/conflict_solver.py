@@ -9,8 +9,9 @@ from .config import CommitConfig
 from .rebase_conflicts import exact_resolution, rename_cohorts
 from .rebase_drivers import structural_resolution
 from .rebase_producers import RecordCollision, resolve_produced
-from .rebase_types import Conflict, Resolution, Stage, Stop, blob_sizes
+from .rebase_types import Conflict, Resolution, Stage, Stop
 from .rebase_verify import original_resolution
+from .rebase_workspace_git import object_sizes
 
 
 def deterministic_resolutions(stop: Stop, sources: Sequence[Conflict]) -> list[Resolution]:
@@ -41,12 +42,8 @@ def deterministic_resolutions(stop: Stop, sources: Sequence[Conflict]) -> list[R
                 text.append(conflict)
         # Do not hydrate megabyte binary/packed conflicts to discover that no text driver applies.
         limit = 1 << 20
-        sizes = blob_sizes(
-            stop.work, list(dict.fromkeys(s.oid for c in text for s in (c.base, c.current, c.incoming) if s))
-        )
-        eligible = [
-            c for c in text if all(s and sizes.get(s.oid, limit + 1) <= limit for s in (c.base, c.current, c.incoming))
-        ]
+        sizes = object_sizes(stop.work, "blob", (s.oid for c in text for s in (c.base, c.current, c.incoming) if s))
+        eligible = [c for c in text if all(s and sizes[s.oid] <= limit for s in (c.base, c.current, c.incoming))]
         if sum(sizes.values()) <= 8 * limit:
             stop.prefetch(stage for c in eligible for stage in (c.base, c.current, c.incoming))
         for conflict in eligible:

@@ -65,7 +65,7 @@ def native_git_env(*, private: bool = False) -> dict[str, str]:
     return env
 
 
-def _git(
+def native_git(
     repo: Path,
     *args: str,
     env: dict[str, str] | None = None,
@@ -73,6 +73,12 @@ def _git(
     check: bool = True,
     fd: int | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
+    """Run Git as the native sequencer does, unlike the workspace's plumbing `git`.
+
+    Object replay must merge and commit exactly like `git rebase`: fixed rebase/merge/hook
+    settings, editor variables, a caller env (alternates, index, attribute source) and the
+    runner lock's inherited descriptor.
+    """
     command = ["git", *(word for setting in _NATIVE_CONFIG for word in ("-c", setting)), *args]
     try:
         result = subprocess.run(
@@ -100,7 +106,7 @@ def _text(result: subprocess.CompletedProcess[bytes]) -> str:
 
 
 def _pin(repo: Path, ref: str, env: dict[str, str] | None = None) -> str:
-    result = _git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}", env=env, check=False)
+    result = native_git(repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}", env=env, check=False)
     if result.returncode:
         raise LgitError(
             f"No committed rebase ref {ref!r} in {repo}; name a local ref, commit OID, or configured tracking ref"
@@ -111,14 +117,14 @@ def _pin(repo: Path, ref: str, env: dict[str, str] | None = None) -> str:
 def _ancestor(repo: Path, old: str, new: str, env: dict[str, str] | None = None) -> bool:
     if old == new:
         return True
-    result = _git(repo, "merge-base", "--is-ancestor", old, new, env=env, check=False)
+    result = native_git(repo, "merge-base", "--is-ancestor", old, new, env=env, check=False)
     if result.returncode not in (0, 1):
         raise GitError(f"cannot compare {old} and {new}: {_diagnostic(result)}")
     return not result.returncode
 
 
 def _valid_ref(repo: Path, name: str) -> bool:
-    return not _git(repo, "check-ref-format", name, check=False).returncode
+    return not native_git(repo, "check-ref-format", name, check=False).returncode
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +152,7 @@ class _Refs:
         if self._specs is None:
             self._specs = {}
             if self.tracking:
-                result = _git(self.root, "config", "--null", "--get-regexp", r"^remote\..*\.fetch$", check=False)
+                result = native_git(self.root, "config", "--null", "--get-regexp", r"^remote\..*\.fetch$", check=False)
                 if result.returncode not in (0, 1):
                     raise GitError(f"cannot read remote refspecs: {_diagnostic(result)}")
                 for row in result.stdout.split(b"\0"):
@@ -186,7 +192,7 @@ class _Refs:
     def exact(self, name: str) -> _Ref:
         is_tracking_ref = self.tracking and name.startswith("refs/remotes/")
         if is_tracking_ref and name.endswith("/HEAD"):
-            symref = _git(self.root, "symbolic-ref", "-q", name, check=False)
+            symref = native_git(self.root, "symbolic-ref", "-q", name, check=False)
             if not symref.returncode:
                 name = _text(symref)
         mappings = self.mappings(name) if is_tracking_ref else []
@@ -203,11 +209,11 @@ class _Refs:
         if name not in ("@{upstream}", "@{u}") and not _valid_ref(self.root, f"refs/heads/{name}"):
             raise LgitError(f"Invalid rebase ref {name!r}; revision expressions and commands are not accepted")
 
-        branch = _git(self.root, "symbolic-ref", "-q", "HEAD", check=False)
+        branch = native_git(self.root, "symbolic-ref", "-q", "HEAD", check=False)
         current = _text(branch) if not branch.returncode else ""
         upstream = remote_ref = ""
         if current and (name in ("@{upstream}", "@{u}") or self.tracking):
-            row = _text(_git(self.root, "for-each-ref", "--format=%(upstream)%00%(upstream:remoteref)", current))
+            row = _text(native_git(self.root, "for-each-ref", "--format=%(upstream)%00%(upstream:remoteref)", current))
             upstream, _, remote_ref = row.partition("\0")
             if name in ("@{upstream}", "@{u}"):
                 if upstream:
@@ -219,13 +225,13 @@ class _Refs:
             raise LgitError("A detached HEAD has no configured upstream")
 
         candidates = {f"refs/{prefix}{name}" for prefix in ("", "heads/", "tags/", "remotes/")}
-        names = _text(_git(self.root, "for-each-ref", "--format=%(refname)", *sorted(candidates)))
+        names = _text(native_git(self.root, "for-each-ref", "--format=%(refname)", *sorted(candidates)))
         matches = candidates.intersection(names.splitlines())
         explicit_remote = f"refs/remotes/{name}"
         if explicit_remote not in matches and "/" in name and self.mappings(explicit_remote):
             matches.add(explicit_remote)
         if not matches and self.tracking:
-            cached = _text(_git(self.root, "for-each-ref", "--format=%(refname)", "refs/remotes/"))
+            cached = _text(native_git(self.root, "for-each-ref", "--format=%(refname)", "refs/remotes/"))
             # A branch basename is only a shortcut for a configured tracking ref.
             matches.update(
                 ref
@@ -251,9 +257,9 @@ def _resolve(root: Path, refs: _Refs, value: str) -> _Ref:
     if not checkout or not ref:
         raise LgitError(f"Invalid checkout-qualified rebase ref {value!r}")
     external = (root / checkout).resolve()
-    result = _git(external, "rev-parse", "--show-toplevel", check=False)
+    result = native_git(external, "rev-parse", "--show-toplevel", check=False)
     if result.returncode:
-        bare = _git(external, "rev-parse", "--is-bare-repository", check=False)
+        bare = native_git(external, "rev-parse", "--is-bare-repository", check=False)
         if bare.returncode or _text(bare) != "true":
             raise LgitError(f"Not a Git checkout: {external}")
     elif Path(_text(result)).resolve() != external:
@@ -270,7 +276,7 @@ def _fetch(root: Path, choices: Sequence[_Ref], dry_run: bool) -> tuple[str, ...
     for remote, batch in mappings.items():
         ordered = sorted(batch, key=lambda item: item.dst)
         if not dry_run:
-            _git(
+            native_git(
                 root,
                 "fetch",
                 "--no-tags",
@@ -291,7 +297,7 @@ def _fetch(root: Path, choices: Sequence[_Ref], dry_run: bool) -> tuple[str, ...
 
 def _require_complete_history(repo: Path) -> None:
     shallow, grafts = _text(
-        _git(repo, "rev-parse", "--is-shallow-repository", "--path-format=absolute", "--git-path", "info/grafts")
+        native_git(repo, "rev-parse", "--is-shallow-repository", "--path-format=absolute", "--git-path", "info/grafts")
     ).split("\n", 1)
     if shallow == "true" or _file(Path(grafts)):
         raise LgitError(f"Cannot pin complete ancestry in a shallow or grafted repository: {repo}")
@@ -301,13 +307,15 @@ def _alternates(root: Path, external: tuple[str, ...]) -> dict[str, str] | None:
     if not external:
         return None
     env = native_git_env()
-    expected = _text(_git(root, "rev-parse", "--show-object-format"))
+    expected = _text(native_git(root, "rev-parse", "--show-object-format"))
     stores = []
     for directory in external:
         repo = Path(directory)
-        if _text(_git(repo, "rev-parse", "--show-object-format")) != expected:
+        if _text(native_git(repo, "rev-parse", "--show-object-format")) != expected:
             raise LgitError(f"Checkout {directory} uses a different Git object format")
-        path = _git(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects").stdout.removesuffix(b"\n")
+        path = native_git(repo, "rev-parse", "--path-format=absolute", "--git-path", "objects").stdout.removesuffix(
+            b"\n"
+        )
         # Git accepts C-quoted alternate paths, including the list separator.
         stores.append(
             b'"'
@@ -375,7 +383,9 @@ def plan_rebase(
         )
     )
     env = _alternates(root, external)
-    lines = _git(root, "rev-list", "--reverse", "--topo-order", "--parents", source, f"^{cut}", "--", env=env).stdout
+    lines = native_git(
+        root, "rev-list", "--reverse", "--topo-order", "--parents", source, f"^{cut}", "--", env=env
+    ).stdout
     parents = {oid: old_parents for oid, *old_parents in (line.decode().split() for line in lines.splitlines())}
     commits = tuple(parents)
     merges = tuple(oid for oid, values in parents.items() if len(values) > 1)
@@ -619,7 +629,7 @@ def possible_overlaps(root: Path, plan: Plan, dirty: set[bytes]) -> list[bytes]:
     """List dirty paths overlapping the old-tip/destination delta, not predicted replay conflicts."""
     if not dirty or plan.action == "noop":
         return []
-    raw = _git(
+    raw = native_git(
         root,
         "diff-tree",
         "--no-commit-id",
@@ -673,7 +683,7 @@ class NativeController:
 
     def _git(self, *args: str, **kwargs) -> subprocess.CompletedProcess[bytes]:
         kwargs.setdefault("env", self._env)
-        return _git(self.work, *args, **kwargs)
+        return native_git(self.work, *args, **kwargs)
 
     def _bind_admin(self) -> None:
         root, entry = _directory_identity(self.work), _git_entry(self.work)

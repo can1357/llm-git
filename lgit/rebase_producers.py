@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import math
 import os
 import shutil
 import signal
@@ -22,7 +21,7 @@ from typing import TYPE_CHECKING, Any, cast
 from .errors import LgitError
 from .git import run_git_bytes
 from .rebase_config import DriverCommand, RebaseCodec, RebaseGenerator, matches
-from .rebase_types import Conflict, Resolution, Stage, Stop, write_json
+from .rebase_types import Conflict, Resolution, Stage, Stop, parse_json, write_json
 
 if TYPE_CHECKING:
     from .config import CommitConfig
@@ -155,25 +154,6 @@ def _digest(data: bytes) -> str:
 
 def _json(value: object) -> bytes:
     return json.dumps(value, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("ascii")
-
-
-def _parse_json(raw: bytes) -> JSON:
-    def pairs(items: list[tuple[str, JSON]]) -> dict[str, JSON]:
-        result = dict(items)
-        if len(result) != len(items):
-            raise ValueError("duplicate JSON key")
-        return result
-
-    def constant(value: str) -> None:
-        raise ValueError(f"non-finite JSON value {value}")
-
-    def floating(value: str) -> float:
-        result = float(value)
-        if not math.isfinite(result):
-            raise ValueError(f"non-finite JSON value {value}")
-        return result
-
-    return cast(JSON, json.loads(raw, object_pairs_hook=pairs, parse_constant=constant, parse_float=floating))
 
 
 def _hash_file(path: Path) -> str:
@@ -510,10 +490,10 @@ def _validate_outputs(
         if _digest(data) != after[name][2]:
             raise _DriverError(f"generator output changed after validation: {name}")
         if generator.validator == "json":
-            _parse_json(data)
+            parse_json(data)
         outputs[name] = data
     if generator.validator == "export_viewer":
-        manifest = _parse_json(next(iter(outputs.values())))
+        manifest = parse_json(next(iter(outputs.values())))
         if not isinstance(manifest, dict) or set(manifest) != {"file", "size", "integrity"}:
             raise _DriverError("invalid export-viewer manifest schema")
         filename = manifest["file"]
@@ -582,8 +562,8 @@ class _CodecRun:
         return _execute(self.ctx, self.session, self.repo, (*self.args, op), raw)
 
     def decode(self, raw: bytes) -> dict[str, JSON]:
-        _parse_json(raw)
-        return _catalog(_parse_json(self.call("decode", raw)))
+        parse_json(raw)
+        return _catalog(parse_json(self.call("decode", raw)))
 
     def encode(self, catalog: dict[str, JSON]) -> bytes:
         return self.call("encode", _json(catalog))

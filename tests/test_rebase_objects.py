@@ -254,7 +254,7 @@ def test_lfs_transfer_declines_inexact_result(objects: _Repo, monkeypatch: pytes
     with pytest.raises(WorkspaceBlocked, match="changed an exact one-sided object transfer"):
         replay.commit(pick, wrong_tree)
 
-    git_command = rebase_objects._git
+    git_command = rebase_objects.native_git
 
     def wrong_result(work: Path, command: str, *args: str, **kwargs: object) -> CompletedProcess[bytes]:
         result = git_command(work, command, *args, **kwargs)
@@ -262,7 +262,7 @@ def test_lfs_transfer_declines_inexact_result(objects: _Repo, monkeypatch: pytes
             result.stdout = wrong_tree.encode() + b"\0" + result.stdout.partition(b"\0")[2]
         return result
 
-    monkeypatch.setattr(rebase_objects, "_git", wrong_result)
+    monkeypatch.setattr(rebase_objects, "native_git", wrong_result)
     replay = objects.start(objects.plan(dest, source))
     assert replay is not None
     assert replay.pick(source, dest) is None
@@ -274,7 +274,7 @@ def test_merge_warning_declines_instead_of_failing(objects: _Repo, monkeypatch: 
     base = objects.commit(base_tree)
     dest = objects.commit(objects.tree({b"target": b"upstream\n"}, base=base_tree), base)
     source = objects.commit(objects.tree({b"other": b"incoming\n"}, base=base_tree), base)
-    git_command = rebase_objects._git
+    git_command = rebase_objects.native_git
 
     def warned(work: Path, command: str, *args: str, **kwargs: object) -> CompletedProcess[bytes]:
         result = git_command(work, command, *args, **kwargs)
@@ -282,7 +282,7 @@ def test_merge_warning_declines_instead_of_failing(objects: _Repo, monkeypatch: 
             result.stderr = b"warning: ignoring broken ref refs/heads/stale\n"
         return result
 
-    monkeypatch.setattr(rebase_objects, "_git", warned)
+    monkeypatch.setattr(rebase_objects, "native_git", warned)
     replay = objects.start(objects.plan(dest, source))
     assert replay is not None
     assert replay.pick(source, dest) is None

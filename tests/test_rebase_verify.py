@@ -14,7 +14,7 @@ from lgit.rebase_config import parse_rebase_drivers
 from lgit.rebase_conflicts import unmerged
 from lgit.rebase_objects import ObjectPick
 from lgit.rebase_plan import NativeAction
-from lgit.rebase_types import Plan, Resolution, Stage, Stop
+from lgit.rebase_types import Plan, Resolution, Stage, Stop, parse_json
 
 
 def _commit(repo, git, parent, message, changes):
@@ -868,7 +868,7 @@ def test_object_does_not_load_an_over_budget_overlap(repo, run_git, tmp_path, mo
         pytest.fail("over-budget proof read blob bodies or attempted to commit")
 
     monkeypatch.setattr(rebase_verify, limit, budget)
-    monkeypatch.setattr(rebase_verify, "_blobs", unexpected)
+    monkeypatch.setattr(rebase_verify, "read_objects", unexpected)
     assert (
         verifier.verify_object(ObjectPick(original, cut, target, tree, ()), commit=unexpected, policy=unexpected)
         is None
@@ -959,3 +959,11 @@ def test_object_final_binds_every_checkpoint_and_rejects_mixed_or_stale_run(repo
     (repo / ".git" / "CHERRY_PICK_HEAD").unlink()
     (repo / "one").write_text("unverified worktree change\n", encoding="utf-8")
     assert "worktree" in (verify() or "")
+
+
+def test_json_ambiguity_is_invalid_but_only_records_reject_out_of_range_numbers() -> None:
+    assert rebase_verify.validate_scoped_syntax(b"limits.json", b'{"max": 1e999}') is None
+    assert rebase_verify.validate_scoped_syntax(b"x.json", b'{"a": 1, "a": 2}') == "duplicate JSON key 'a'"
+    assert rebase_verify.validate_scoped_syntax(b"x.json", b'{"a": NaN}') == "non-finite JSON value NaN"
+    with pytest.raises(ValueError, match="non-finite JSON value 1e999"):
+        parse_json(b'{"size": 1e999}')

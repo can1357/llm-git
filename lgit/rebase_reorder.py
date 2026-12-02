@@ -18,11 +18,10 @@ from typing import Any
 from tree_sitter import Node
 
 from .errors import GitError
-from .rebase_oracle import _GIT_TIMEOUT, REGULAR, _batch_objects, _commit_infos, safe_path, tree_entries
-from .rebase_plan import native_git_env
+from .rebase_oracle import _GIT_TIMEOUT, REGULAR, _commit_infos, safe_path, tree_entries
 from .rebase_regions import lf_lines
-from .rebase_types import Conflict, Plan, Resolution, Stage, Stop, blob_sizes
-from .rebase_workspace_git import is_private_checkout
+from .rebase_types import Conflict, Plan, Resolution, Stage, Stop
+from .rebase_workspace_git import git_argv, git_env, is_private_checkout, object_sizes, read_objects
 from .syntax_tree import parse
 
 _MAX_BLOB = 256_000
@@ -301,16 +300,14 @@ class _EvidenceTimeout(Exception):
 
 
 def _patch_lines(work: Path, args: Sequence[str], *, allowed: tuple[int, ...] = (0,)) -> Iterator[str]:
-    env = native_git_env(private=is_private_checkout(work))
-    env["GIT_ALLOW_PROTOCOL"] = ""
     # Git pickaxe may select a large file with a two-line API change. Limit
     # every Python-side read and keep the bulk output only in a temporary file.
     with tempfile.TemporaryFile() as patch:
         try:
             result = subprocess.run(
-                ["git", "--glob-pathspecs", "-c", "core.quotePath=true", *args],
+                git_argv(["--glob-pathspecs", "-c", "core.quotePath=true", *args]),
                 cwd=work,
-                env=env,
+                env=git_env(private=is_private_checkout(work)),
                 stdout=patch,
                 stderr=subprocess.DEVNULL,
                 timeout=_GIT_TIMEOUT,
@@ -1021,12 +1018,12 @@ def _compose(base: list[str], current: list[str], incoming: list[str]) -> bytes 
 
 def _texts(work: Path, trees: Sequence[dict[bytes, Stage]]) -> dict[Stage, str]:
     stages = {stage for tree in trees for stage in tree.values() if stage.mode in REGULAR}
-    sizes = blob_sizes(work, tuple(dict.fromkeys(stage.oid for stage in stages)))
-    stages = {stage for stage in stages if sizes.get(stage.oid, _MAX_BLOB + 1) <= _MAX_BLOB}
+    sizes = object_sizes(work, "blob", (stage.oid for stage in stages))
+    stages = {stage for stage in stages if sizes[stage.oid] <= _MAX_BLOB}
     oids = tuple({stage.oid for stage in stages})
     if sum(sizes[oid] for oid in oids) > 8 * _MAX_BLOB:
         return {}
-    blobs = _batch_objects(work, "blob", oids)
+    blobs = read_objects(work, "blob", oids)
     result = {}
     for stage in stages:
         data = blobs[stage.oid]
@@ -1294,7 +1291,7 @@ def reorder_roundtrips(
                 or (row["mode"], row["oid"]) != (verified.mode, verified.oid)
                 or proof is None
                 or proof._proof is None
-                or _batch_objects(work, "blob", (verified.oid,))[verified.oid] != proof._proof
+                or read_objects(work, "blob", (verified.oid,))[verified.oid] != proof._proof
                 or any(_attribs_active(work, oid, path) for oid in (step.before, original, feature, parent))
             ):
                 continue

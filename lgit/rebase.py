@@ -37,6 +37,7 @@ from .rebase_workspace import (
     workspace_dirty_summary,
     workspace_path,
 )
+from .rebase_workspace_git import one
 
 
 def _plan_summary(plan: Plan, dirty: str) -> None:
@@ -259,7 +260,7 @@ async def _replay(tx: Transaction, work: Path, config: CommitConfig, *, start: b
                 if reason and disputed:
                     from .rebase_checkpoint_model import review_checkpoint
 
-                    candidate = git.get_head_hash(work)
+                    candidate = one(work, "rev-parse", "HEAD")
                     edits, reason = await review_checkpoint(
                         work, tx.directory, tx.plan, original, sorted(disputed), reason, config, intent=tx.intent
                     )
@@ -321,12 +322,12 @@ async def _drive(tx: Transaction, config: CommitConfig, *, fresh: bool) -> int:
                 check_workspace_replay(work, tx.directory, current=True)
                 if reason := verify_final(work, tx.directory, tx.plan, config, root=tx.root):
                     return _pending(tx, work, "blocked", reason)
-            tx.verified = git.get_head_hash(work)
+            tx.verified = one(work, "rev-parse", "HEAD")
             tx.enter("staged")
         for phase in ("staged", "unstaged"):
             if tx.phase not in {phase, f"{phase}-restore"}:
                 continue
-            if git.get_head_hash(work) != tx.verified:
+            if one(work, "rev-parse", "HEAD") != tx.verified:
                 return _pending(tx, work, "stale", "the verified private commit changed before dirty restoration")
             resume = tx.phase.endswith("-restore")
             if not resume:
@@ -347,7 +348,7 @@ async def _drive(tx: Transaction, config: CommitConfig, *, fresh: bool) -> int:
             tx.enter("unstaged" if phase == "staged" else "publishing")
         if tx.phase != "publishing":
             raise LgitError(f"unknown rebase recovery phase: {tx.phase!r}")
-        if git.get_head_hash(work) != tx.verified:
+        if one(work, "rev-parse", "HEAD") != tx.verified:
             return _pending(tx, work, "stale", "private HEAD no longer matches the verified commit")
         with profile.section("rebase.publish"):
             status, detail = publish_workspace(tx.root, work, tx.directory, tx.plan, config)

@@ -17,19 +17,20 @@ from .rebase_oracle import (
     Ledger,
     ProtocolError,
     _index_entries,
+    action_positions,
     adjudicate,
     as_text,
     digest,
     display,
-    object_sizes,
     path_id,
+    proposed_entries,
     read_git,
     safe_path,
     saved_question,
     string,
     tree_entries,
     watcher_active,
-    watcher_ok,
+    watcher_failures,
 )
 from .rebase_plan import native_action
 from .rebase_regions import checkpoint_regions
@@ -42,6 +43,7 @@ from .rebase_workers import (
     _siblings,
     _verify_migration,
 )
+from .rebase_workspace_git import object_sizes
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -144,12 +146,8 @@ def _files(
     stages = {stage for tree in (*trees.values(), reorder_tree) for stage in tree.values()}
     if any(stage.mode not in REGULAR for stage in stages):
         raise ProtocolError("checkpoint projections require manual file-kind review")
-    ids = list(dict.fromkeys(stage.oid for stage in stages))
-    sizes = object_sizes(stop.work, ids)
-    if (
-        any(sizes.get(oid, MAX_SCOPED_BLOB + 1) > MAX_SCOPED_BLOB for oid in ids)
-        or sum(sizes.values()) > _MAX_EVIDENCE_BYTES
-    ):
+    sizes = object_sizes(stop.work, "blob", (stage.oid for stage in stages))
+    if any(size > MAX_SCOPED_BLOB for size in sizes.values()) or sum(sizes.values()) > _MAX_EVIDENCE_BYTES:
         raise ProtocolError("checkpoint projections exceed the bounded blob budget")
     stop.prefetch(stages)
     by_oid = {stage.oid: stage for stage in stages}
@@ -294,34 +292,26 @@ def _watchers(
     rules: Sequence[dict[str, Any]],
 ) -> None:
     # Never replace an earlier watcher with one that accepts the contradiction.
-    order = {oid: pos for pos, oid in enumerate(stop.plan.order or stop.plan.commits)}
-    for rule in [*previous, *rules]:
-        for watch in rule["watchers"]:
-            path = evidence.paths.get(watch["file_id"])
-            if path is None or not watcher_active(watch, stop.original, order):
-                continue
-            if path in proposed:
-                edit = proposed[path]
-                present, data = edit.mode is not None, edit.data
-                if edit.oid is not None and data is None and watch["op"] not in ("present", "missing"):
-                    assert edit.mode is not None
-                    data = stop.blob(Stage(edit.mode, edit.oid))
-            elif rule in rules:
-                row = evidence.siblings[watch["file_id"]].get("staged")
-                present, data = row is not None, None
-                if (
-                    row
-                    and row["mode"] in REGULAR
-                    and watch["op"] not in ("present", "missing")
-                    and object_sizes(stop.work, [row["oid"]]).get(row["oid"], MAX_SCOPED_BLOB + 1) <= MAX_SCOPED_BLOB
-                ):
-                    data = stop.blob(Stage(row["mode"], row["oid"]))
-            else:
-                continue  # Previous watchers on untouched paths remain the verifier's responsibility.
-            if not watcher_ok(watch, present, data):
-                raise ProtocolError(
-                    f"checkpoint candidate contradicts required watcher {rule['id']} for {display(path)}"
-                )
+    entries, contents = proposed_entries(stop, proposed.values())
+    failures = watcher_failures(
+        stop.work,
+        stop.state_dir,
+        [*previous, *rules],
+        stop.original,
+        lambda _: entries,
+        only=proposed.keys(),
+        contents=contents,
+    )
+    # New watchers also bind the frozen siblings they observe. Previous watchers on
+    # untouched paths remain the verifier's responsibility.
+    staged = {evidence.paths[fid]: row.get("staged") for fid, row in evidence.siblings.items()}
+    siblings = {path: Stage(row["mode"], row["oid"]) for path, row in staged.items() if row is not None}
+    failures += watcher_failures(
+        stop.work, stop.state_dir, rules, stop.original, lambda _: siblings, only=staged.keys() - proposed.keys()
+    )
+    if failures:
+        rule, _, path = failures[0]
+        raise ProtocolError(f"checkpoint candidate contradicts required watcher {rule['id']} for {display(path)}")
 
 
 async def review_checkpoint(
@@ -410,11 +400,14 @@ async def review_checkpoint(
         context = digest(intent)
         if prior and prior["questions"] and prior["context"] == context:
             return [], saved_question(prior)
-        order = {oid: pos for pos, oid in enumerate(plan.order or plan.commits)}
+        watched = ledger.watcher_rules()
+        positions = action_positions(state_dir, watched)
         previous = [
             rule
-            for rule in ledger.watcher_rules()
-            if any(watch["file_id"] in files and watcher_active(watch, original, order) for watch in rule["watchers"])
+            for rule in watched
+            if any(
+                watch["file_id"] in files and watcher_active(watch, original, positions) for watch in rule["watchers"]
+            )
         ]
         bindings = {fid: digest([identity, file.binding, context]) for fid, file in files.items()}
         name = (
@@ -431,7 +424,7 @@ async def review_checkpoint(
                 rule["id"]: [
                     watch
                     for watch in rule["watchers"]
-                    if watch["file_id"] in files and watcher_active(watch, original, order)
+                    if watch["file_id"] in files and watcher_active(watch, original, positions)
                 ]
                 for rule in previous
             },

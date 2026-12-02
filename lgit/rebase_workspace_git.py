@@ -344,7 +344,8 @@ def index_stat(root: Path, *, index: Path | None = None) -> tuple[Entries, dict[
     return entries, stats
 
 
-def blob_sizes(root: Path, oids: Iterable[str]) -> dict[str, int]:
+def object_sizes(root: Path, kind: Literal["blob", "commit"], oids: Iterable[str]) -> dict[str, int]:
+    """Size pinned objects of one type without loading them; any other object or expression is an error."""
     wanted = dict.fromkeys(oids)
     if not wanted:
         return {}
@@ -354,17 +355,30 @@ def blob_sizes(root: Path, oids: Iterable[str]) -> dict[str, int]:
         "--batch-check=%(objectname) %(objecttype) %(objectsize)",
         data="".join(f"{oid}\n" for oid in wanted).encode("ascii"),
     ).stdout
+    expected = kind.encode("ascii")
+    rows = raw.splitlines()
+    if len(rows) != len(wanted):
+        raise GitError(f"incomplete pinned {kind} sizes")
     sizes = {}
-    for row in raw.splitlines():
+    for oid, row in zip(wanted, rows, strict=True):
         fields = row.split()
-        if len(fields) != 3 or fields[1] != b"blob":
-            raise GitError(f"indexed blob {fields[0].decode('ascii')} is unavailable")
-        sizes[fields[0].decode("ascii")] = int(fields[2])
+        if len(fields) != 3 or fields[0] != oid.encode("ascii") or fields[1] != expected:
+            raise GitError(f"pinned {kind} {oid} is unavailable")
+        sizes[oid] = int(fields[2])
     return sizes
 
 
+def read_objects(root: Path, kind: Literal["blob", "tree", "commit"], oids: Iterable[str]) -> dict[str, bytes]:
+    """Read each distinct pinned object of one type through a single Git process."""
+    wanted = dict.fromkeys(oids)
+    if not wanted:
+        return {}
+    with object_reader(root, kind) as read:
+        return {oid: read(oid) for oid in wanted}
+
+
 @contextmanager
-def object_reader(root: Path, kind: Literal["blob", "tree"]) -> Iterator[Callable[[str], bytes]]:
+def object_reader(root: Path, kind: Literal["blob", "tree", "commit"]) -> Iterator[Callable[[str], bytes]]:
     """Stream pinned objects of one type through a single Git process."""
     expected = kind.encode("ascii")
     with (
@@ -386,11 +400,11 @@ def object_reader(root: Path, kind: Literal["blob", "tree"]) -> Iterator[Callabl
             requests.flush()
             header = responses.readline().split()
             if len(header) != 3 or header[0] != oid.encode("ascii") or header[1] != expected:
-                raise GitError(f"indexed {kind} {oid} is unavailable")
+                raise GitError(f"pinned {kind} {oid} is unavailable")
             size = int(header[2])
             data = responses.read(size)
             if len(data) != size or responses.read(1) != b"\n":
-                raise GitError(f"incomplete indexed {kind} {oid}")
+                raise GitError(f"incomplete pinned {kind} {oid}")
             return data
 
         try:
@@ -400,7 +414,7 @@ def object_reader(root: Path, kind: Literal["blob", "tree"]) -> Iterator[Callabl
             responses.close()
         if process.wait():
             errors.seek(0)
-            raise GitError(f"could not read indexed {kind}s: {errors.read().decode(errors='replace').strip()}")
+            raise GitError(f"could not read pinned {kind}s: {errors.read().decode(errors='replace').strip()}")
 
 
 def path_stamp(info: os.stat_result) -> list[int]:

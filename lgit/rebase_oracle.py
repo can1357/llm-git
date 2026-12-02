@@ -9,7 +9,7 @@ import os
 import re
 import subprocess
 from base64 import b64decode, b64encode
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from itertools import islice
@@ -21,8 +21,8 @@ import httpx
 from . import api
 from .errors import GitError, LgitError
 from .rebase_plan import native_action, native_git_env
-from .rebase_types import Stage, Stop, blob_sizes, write_json
-from .rebase_workspace_git import is_private_checkout
+from .rebase_types import Resolution, Stage, Stop, write_json
+from .rebase_workspace_git import is_private_checkout, object_sizes, present_objects, read_objects, store_bytes
 from .templates import render_rebase_prompt
 
 if TYPE_CHECKING:
@@ -132,12 +132,6 @@ def read_git(work: Path, args: Sequence[str], *, data: bytes | None = None) -> b
     return result.stdout
 
 
-def object_sizes(work: Path, oids: Sequence[str]) -> dict[str, int]:
-    if any(not _OID.fullmatch(oid) for oid in oids):
-        raise ProtocolError("unbound Git object ID")
-    return blob_sizes(work, oids)
-
-
 def tree_entries(work: Path, commit: str, paths: Sequence[bytes]) -> dict[bytes, Stage]:
     if not paths:
         return {}
@@ -177,9 +171,11 @@ def _index_entries(work: Path, paths: Sequence[bytes]) -> dict[bytes, Stage]:
 
 
 def _read_blob(work: Path, oid: str) -> bytes | None:
-    if object_sizes(work, [oid]).get(oid, MAX_SCOPED_BLOB + 1) > MAX_SCOPED_BLOB:
+    if not _OID.fullmatch(oid):
+        raise ProtocolError("unbound Git object ID")
+    if object_sizes(work, "blob", [oid])[oid] > MAX_SCOPED_BLOB:
         return None
-    return read_git(work, ["cat-file", "blob", oid])
+    return read_objects(work, "blob", [oid])[oid]
 
 
 def as_text(data: bytes | None) -> str:
@@ -191,46 +187,12 @@ def as_text(data: bytes | None) -> str:
         raise ProtocolError("scoped text is not UTF-8") from exc
 
 
-def _batch_objects(work: Path, kind: str, oids: Sequence[str]) -> dict[str, bytes]:
-    if not oids:
-        return {}
-    raw = read_git(work, ["cat-file", "--batch"], data=("\n".join(oids) + "\n").encode("ascii"))
-    objects = {}
-    pos = 0
-    for oid in oids:
-        end = raw.find(b"\n", pos)
-        head = raw[pos:end].split()
-        if len(head) != 3 or head[:2] != [oid.encode("ascii"), kind.encode("ascii")] or not head[2].isdigit():
-            raise GitError(f"scoped evidence expected a pinned {kind} object")
-        pos = end + 1
-        end = pos + int(head[2])
-        if raw[end : end + 1] != b"\n":
-            raise GitError("incomplete scoped Git object")
-        objects[oid] = raw[pos:end]
-        pos = end + 1
-    return objects
-
-
-def _batch_sizes(work: Path, kind: bytes, oids: Sequence[str]) -> dict[str, int]:
-    if not oids:
-        return {}
-    checks = read_git(work, ["cat-file", "--batch-check"], data=("\n".join(oids) + "\n").encode("ascii"))
-    sized = {}
-    for row in checks.splitlines():
-        fields = row.split()
-        if len(fields) == 3 and fields[1] == kind and fields[2].isdigit():
-            sized[fields[0].decode("ascii")] = int(fields[2])
-    return sized
-
-
 def _commit_infos(work: Path, oids: Sequence[str]) -> dict[str, dict[str, Any]]:
     if any(not _OID.fullmatch(oid) for oid in oids):
         raise ProtocolError("unbound commit ID")
     oids = tuple(dict.fromkeys(oids))
-    sized = _batch_sizes(work, b"commit", oids)
-    if len(sized) != len(oids):
-        raise GitError("scoped evidence expected a pinned commit")
-    raw = _batch_objects(work, "commit", [oid for oid in oids if sized[oid] <= 128_000])
+    sized = object_sizes(work, "commit", oids)
+    raw = read_objects(work, "commit", (oid for oid in oids if sized[oid] <= 128_000))
     oversized = [oid for oid in oids if oid not in raw]
     infos = {}
     if oversized:
@@ -719,8 +681,8 @@ class Evidence:
                         raise ProtocolError("diff evidence is not bounded regular text")
                     new_refs.append((stage.oid, fid, commit))
             oids = {oid for oid, _, _ in new_refs}
-            sizes = object_sizes(self.stop.work, sorted(oids))
-            if any(sizes.get(oid, MAX_SCOPED_BLOB + 1) > MAX_SCOPED_BLOB for oid in oids):
+            sizes = object_sizes(self.stop.work, "blob", sorted(oids))
+            if any(size > MAX_SCOPED_BLOB for size in sizes.values()):
                 raise ProtocolError("diff evidence is not bounded regular text")
             raw = read_git(
                 self.stop.work,
@@ -917,7 +879,9 @@ def _history_rows(work: Path, oids: list[str]) -> tuple[dict[str, Any], list[tup
 
 def _history_symbols(work: Path, changes: list[tuple[dict[str, Any], str, str]]) -> None:
     oids = list(dict.fromkeys(oid for _, old, new in changes for oid in (old, new) if oid))
-    sizes = _batch_sizes(work, b"blob", oids)
+    # Hints are best effort: a partial clone may lack blobs that replay never reads.
+    present = present_objects(work, oids)
+    sizes = object_sizes(work, "blob", (oid for oid in oids if oid in present))
     sampled = []
     remaining = _INDEX_SAMPLE_BYTES
     # Small blobs throughout the graph can contribute, not just an initial commit window.
@@ -929,7 +893,7 @@ def _history_symbols(work: Path, changes: list[tuple[dict[str, Any], str, str]])
             sampled.append(oid)
             remaining -= size
     symbols = {}
-    for oid, blob in _batch_objects(work, "blob", sampled).items():
+    for oid, blob in read_objects(work, "blob", sampled).items():
         if b"\0" not in blob:
             symbols[oid] = tuple(dict.fromkeys(match[0].decode("ascii") for match in _SYMBOL.finditer(blob)))
     for change, old, new in changes:
@@ -1678,15 +1642,15 @@ async def adjudicate(
     return list(rules.values()), None
 
 
-def watcher_active(watch: dict[str, Any], original: str | None, action_positions: Mapping[str, int]) -> bool:
+def watcher_active(watch: dict[str, Any], original: str | None, positions: Mapping[str, int]) -> bool:
     """Applicability is exact when the ruling supplies explicit old-action boundaries."""
     if "from_action" not in watch and "through_action" not in watch:
         return True
-    pos = action_positions.get(original, len(action_positions)) if original else len(action_positions)
+    pos = positions.get(original, len(positions)) if original else len(positions)
     return (
-        action_positions.get(watch.get("from_action", ""), 0)
+        positions.get(watch.get("from_action", ""), 0)
         <= pos
-        <= action_positions.get(watch.get("through_action", ""), len(action_positions))
+        <= positions.get(watch.get("through_action", ""), len(positions))
     )
 
 
@@ -1704,54 +1668,93 @@ def watcher_ok(watch: dict[str, Any], present: bool, data: bytes | None) -> bool
     return data.count(text) == watch["count"]
 
 
-def _positions(state_dir: Path, rules: Sequence[dict[str, Any]]) -> dict[str, int]:
+def action_positions(state_dir: Path, rules: Sequence[dict[str, Any]]) -> dict[str, int]:
+    """Number old actions as the dossier's emitted action index, which bounded every watcher interval."""
     if not any("from_action" in watch or "through_action" in watch for rule in rules for watch in rule["watchers"]):
         return {}
     actions = json.loads((state_dir / "rebase-dossier.json").read_text())["action_index"]
     return {oid: i for i, oid in enumerate(actions)}
 
 
-def _test_watchers(
+def proposed_entries(stop: Stop, resolutions: Iterable[Resolution]) -> tuple[dict[bytes, Stage], dict[str, bytes]]:
+    """Observe proposed edits as index entries; unstored bytes are hashed, never written."""
+    algorithm = "sha1" if len(stop.head) == 40 else "sha256"
+    entries: dict[bytes, Stage] = {}
+    contents: dict[str, bytes] = {}
+    for edit in resolutions:
+        if edit.mode is None:
+            continue
+        oid = edit.oid
+        if edit.data is not None:
+            oid = oid or store_bytes(edit.data, algorithm, None)
+            contents[oid] = edit.data
+        assert oid is not None
+        entries[edit.path] = Stage(edit.mode, oid)
+    return entries, contents
+
+
+def watcher_failures(
     work: Path,
+    state_dir: Path,
     rules: Sequence[dict[str, Any]],
-    entries: Callable[[Sequence[bytes]], dict[bytes, Stage]],
     original: str | None,
-    action_positions: Mapping[str, int],
-    failed_paths: set[bytes] | None = None,
-) -> list[str]:
-    selected = [
-        (rule, watch, b64decode(rule["paths"][watch["file_id"]]))
-        for rule in rules
-        for watch in rule["watchers"]
-        if watcher_active(watch, original, action_positions)
-    ]
+    entries: Callable[[Sequence[bytes]], Mapping[bytes, Stage]],
+    *,
+    only: Set[bytes] | None = None,
+    contents: Mapping[str, bytes] | None = None,
+) -> list[tuple[dict[str, Any], dict[str, Any], bytes]]:
+    """Return each active (rule, watcher, path) that the observed entries contradict.
+
+    `entries` maps requested paths to their present entries; an omitted path is absent.
+    `only` limits the check to those paths. A rule with confirmed endpoint entries requires
+    that exact entry; any other watcher sees bounded regular-file text from `contents` or Git.
+    """
+    positions = action_positions(state_dir, rules)
+    selected = []
+    for rule in rules:
+        for watch in rule["watchers"]:
+            path = b64decode(rule["paths"][watch["file_id"]])
+            if (only is None or path in only) and watcher_active(watch, original, positions):
+                selected.append((rule, watch, path))
     if not selected:
         return []
     found = entries(list(dict.fromkeys(path for _, _, path in selected)))
-    blob_cache: dict[str, bytes | None] = {}
+    contents = contents or {}
+    texts = {oid: data for oid, data in contents.items() if len(data) <= MAX_SCOPED_BLOB}
+    stored = dict.fromkeys(
+        stage.oid
+        for rule, watch, path in selected
+        if rule.get("endpoint_entries") is None
+        and watch["op"] not in ("present", "missing")
+        and (stage := found.get(path)) is not None
+        and stage.mode in REGULAR
+        and stage.oid not in contents
+    )
+    if stored:
+        sizes = object_sizes(work, "blob", stored)
+        texts.update(read_objects(work, "blob", (oid for oid in stored if sizes[oid] <= MAX_SCOPED_BLOB)))
     failures = []
     for rule, watch, path in selected:
         stage = found.get(path)
-        data = None
-        op = watch["op"]
-        if stage and stage.mode in REGULAR and op not in ("present", "missing"):
-            if stage.oid not in blob_cache:
-                blob_cache[stage.oid] = _read_blob(work, stage.oid)
-            data = blob_cache[stage.oid]
         exact = rule.get("endpoint_entries")
-        if exact is None:
-            satisfied = watcher_ok(watch, stage is not None, data)
-        else:
+        if exact is not None:
             entry = exact[watch["file_id"]]
             satisfied = stage == (Stage(entry["mode"], entry["oid"]) if entry is not None else None)
+        else:
+            data = texts.get(stage.oid) if stage is not None and stage.mode in REGULAR else None
+            satisfied = watcher_ok(watch, stage is not None, data)
         if not satisfied:
-            if exact is None and failed_paths is not None and watch["file_id"] in rule["scope"]:
-                failed_paths.add(path)
-            expectation = (
-                "changed from its confirmed exact endpoint" if exact is not None else f"{op} {watch.get('text', '')!r}"
-            )
-            failures.append(f"ruling {rule['id']} ({rule['contract']!r}) failed: {display(path)} {expectation}")
+            failures.append((rule, watch, path))
     return failures
+
+
+def _ruling_failure(rule: dict[str, Any], watch: dict[str, Any], path: bytes) -> str:
+    expectation = (
+        "changed from its confirmed exact endpoint"
+        if rule.get("endpoint_entries") is not None
+        else f"{watch['op']} {watch.get('text', '')!r}"
+    )
+    return f"ruling {rule['id']} ({rule['contract']!r}) failed: {display(path)} {expectation}"
 
 
 def check_rulings(
@@ -1759,14 +1762,14 @@ def check_rulings(
 ) -> list[str]:
     """Check every active replay watcher on the exact committed tree, even if no conflict occurred."""
     rules = [rule for rule in Ledger(state_dir).watcher_rules() if rule["original"] is not None]
-    return _test_watchers(
-        work,
-        rules,
-        lambda paths: tree_entries(work, candidate, paths),
-        original,
-        _positions(state_dir, rules),
-        failed_paths,
-    )
+    failures = watcher_failures(work, state_dir, rules, original, lambda paths: tree_entries(work, candidate, paths))
+    if failed_paths is not None:
+        failed_paths.update(
+            path
+            for rule, watch, path in failures
+            if rule.get("endpoint_entries") is None and watch["file_id"] in rule["scope"]
+        )
+    return [_ruling_failure(*failure) for failure in failures]
 
 
 def check_ruling_index(work: Path, state_dir: Path) -> list[str]:
@@ -1774,7 +1777,8 @@ def check_ruling_index(work: Path, state_dir: Path) -> list[str]:
     # The confirmed endpoint is a committed tree object, not a constraint on
     # the user's independent staged/unstaged edits restored after verification.
     rules = [rule for rule in Ledger(state_dir).watcher_rules() if "endpoint_entries" not in rule]
-    return _test_watchers(work, rules, lambda paths: _index_entries(work, paths), None, _positions(state_dir, rules))
+    failures = watcher_failures(work, state_dir, rules, None, lambda paths: _index_entries(work, paths))
+    return [_ruling_failure(*failure) for failure in failures]
 
 
 def reorder_paths(state_dir: Path, original: str) -> set[bytes]:

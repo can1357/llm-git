@@ -15,9 +15,9 @@ from .conflict_solver import deterministic_resolutions, producer_resolutions, wo
 from .errors import LgitError
 from .rebase_conflicts import rename_cohorts, unmerged
 from .rebase_producers import is_produced, producer_scope
-from .rebase_types import Conflict, LiveOperation, Plan, RebasePaused, Resolution, Stage, Stop, blob_sizes
+from .rebase_types import Conflict, LiveOperation, Plan, RebasePaused, Resolution, Stage, Stop
 from .rebase_workspace_eol import TextPolicy, text_policy
-from .rebase_workspace_git import PathAttrs, guard_git_environment, read_attrs
+from .rebase_workspace_git import PathAttrs, guard_git_environment, object_sizes, read_attrs
 from .resolve_install import Snapshot, capture, index_entries, install_resolutions, read_git, recover_install
 
 _REGULAR = {"100644", "100755"}
@@ -238,8 +238,8 @@ def _stash_preimage(stop: Stop, conflict: Conflict, data: bytes) -> bool:
     if not all(name in data for name in names):
         return False
     oids = tuple(s.oid for s in (conflict.base, cur, incoming) if s)
-    sizes = blob_sizes(stop.work, oids)
-    if any(sizes.get(oid, 1048577) > 1048576 for oid in oids):
+    sizes = object_sizes(stop.work, "blob", oids)
+    if any(sizes[oid] > 1048576 for oid in oids):
         return False
     root = next(
         (p for p in (Path("/tmp"), Path("/var/tmp")) if p.is_dir() and not p.resolve().is_relative_to(stop.work)), None
@@ -296,8 +296,8 @@ def _preview_changes(stop: Stop, conflict: Conflict, sizes: dict[str, int]) -> N
     for label, side in (("current", conflict.current), ("incoming", conflict.incoming)):
         if side == base or any(item and item.mode not in _REGULAR for item in (base, side)):
             continue
-        before, after = (sizes.get(item.oid) if item else 0 for item in (base, side))
-        if before is None or after is None or max(before, after) > 256 * 1024:
+        before, after = (sizes[item.oid] if item else 0 for item in (base, side))
+        if max(before, after) > 256 * 1024:
             continue
         if base and side:
             if base.oid == side.oid:
@@ -495,13 +495,8 @@ async def _resolve(
     native_routes = {edit.path: edit.driver for edit in deterministic}
     workers = [c for c in sources if c.path not in native_routes]
     if dry_run:
-        sizes = blob_sizes(
-            work,
-            tuple(
-                dict.fromkeys(
-                    s.oid for c in selected for s in (c.base, c.current, c.incoming) if s and s.mode in _REGULAR
-                )
-            ),
+        sizes = object_sizes(
+            work, "blob", (s.oid for c in selected for s in (c.base, c.current, c.incoming) if s and s.mode in _REGULAR)
         )
         for c in selected:
             path = c.path
