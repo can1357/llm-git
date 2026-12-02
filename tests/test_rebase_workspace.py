@@ -651,29 +651,148 @@ def test_dirty_live_checkout_is_handed_off_untouched(repo: tuple[Path, Path]) ->
     assert _git(root, "status", "--porcelain") == b"A  notes\n"
 
 
-def test_checkout_interrupted_before_ref_commit_finishes_on_continue(
+class _Crash(Exception):
+    """Stands in for a process dying mid-publication."""
+
+
+def _interrupt_after_checkout(repo: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, plan: Plan, work: Path) -> None:
+    """Let Git install the candidate's index and files, then die before the branch moves."""
+    root, state = repo
+    checkout = workspace._checkout_trees
+
+    def interrupted(live: Path, before: str, after: str) -> str | None:
+        assert checkout(live, before, after) is None
+        raise _Crash
+
+    monkeypatch.setattr(workspace, "_checkout_trees", interrupted)
+    with pytest.raises(_Crash):
+        workspace.publish_workspace(root, work, state, plan, CommitConfig())
+    monkeypatch.setattr(workspace, "_checkout_trees", checkout)
+    assert _head(root) == plan.source and (root / "file").read_text() == "target\n"
+
+
+def test_interrupted_checkout_finishes_on_continue_and_keeps_later_edits(
     repo: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root, state = repo
     plan = _simple(repo)
     work = _candidate(root, state, plan)
     _finish(work, state)
-    checkout = workspace._checkout_trees
-
-    def interrupted(live: Path, before: str, after: str) -> str | None:
-        assert checkout(live, before, after) is None
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(workspace, "_checkout_trees", interrupted)
-    with pytest.raises(KeyboardInterrupt):
+    _interrupt_after_checkout(repo, monkeypatch, plan, work)
+    lock = root / ".git" / "refs" / "heads" / "main.lock"
+    lock.write_text("")
+    with pytest.raises(workspace.WorkspaceBlocked, match="retry lgit rebase --continue"):
         workspace.publish_workspace(root, work, state, plan, CommitConfig())
-    assert _head(root) == plan.source and (root / "file").read_text() == "target\n"
-    monkeypatch.setattr(workspace, "_checkout_trees", checkout)
+    lock.unlink()
+    (root / "file").write_text("edited after the interruption\n")
 
     status, detail = workspace.publish_workspace(root, work, state, plan, CommitConfig())
 
     assert status == "published" and "interrupted checkout" in detail
-    assert _head(root) == plan.target and _git(root, "status", "--porcelain") == b""
+    assert _head(root) == plan.target and _git(root, "status", "--porcelain") == b" M file\n"
+
+
+def test_abort_restores_the_files_of_an_interrupted_checkout(
+    repo: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, state = repo
+    plan = _simple(repo)
+    work = _candidate(root, state, plan)
+    _finish(work, state)
+    _interrupt_after_checkout(repo, monkeypatch, plan, work)
+
+    assert workspace.remove_workspace(root, state) is False
+
+    assert _head(root) == plan.source and (root / "file").read_text() == "base\n"
+    assert _git(root, "status", "--porcelain") == b"" and not work.exists()
+
+
+def test_abort_before_the_candidate_reached_the_live_repository(
+    repo: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, state = repo
+    plan = _simple(repo)
+    work = _candidate(root, state, plan)
+    (work / "file").write_text("private only\n")
+    _git(work, "commit", "-qam", "exists only in the private checkout")
+    _finish(work, state)
+
+    def crash(*args: object, **kwargs: object) -> tuple[str, str]:
+        raise _Crash
+
+    monkeypatch.setattr(workspace, "_checked_publish", crash)
+    with pytest.raises(_Crash):
+        workspace.publish_workspace(root, work, state, plan, CommitConfig())
+    assert json.loads((state / "publication.json").read_text())["state"] == "pending"
+
+    assert workspace.remove_workspace(root, state) is False
+    assert _head(root) == plan.source and (root / "file").read_text() == "base\n"
+
+
+def test_attribute_change_that_filters_unchanged_paths_is_handed_off(
+    repo: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, state = repo
+    (root / "asset.bin").write_bytes(_pointer(b"payload"))
+    (root / "file").write_text("base\n")
+    old = _commit(root, "base")
+    _git(root, "switch", "-qc", "target")
+    (root / ".gitattributes").write_text("*.bin filter=lfs diff=lfs merge=lfs -text\n")
+    (root / "file").write_text("target\n")
+    target = _commit(root, "track binaries with LFS")
+    _git(root, "switch", "-q", "main")
+    tripwire = state / "filter-was-executed"
+    command = f'"{sys.executable}" -c \'from pathlib import Path; Path("{tripwire}").touch(); raise SystemExit(9)\''
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(state / "gitconfig"))
+    for operation in ("clean", "smudge", "process"):
+        _git(root, "config", "--global", f"filter.lfs.{operation}", command)
+    plan = _plan(root, old, target)
+    work = _candidate(root, state, plan)
+    _finish(work, state)
+
+    status, detail = workspace.publish_workspace(root, work, state, plan, CommitConfig())
+
+    assert status == "handoff" and "'asset.bin' needs a filter" in detail
+    assert _head(root) == old and (root / "file").read_text() == "base\n"
+    assert not tripwire.exists()
+
+
+def test_case_only_rename_publishes_on_a_case_folding_checkout(repo: tuple[Path, Path]) -> None:
+    root, state = repo
+    (root / "CaseProbe").touch()
+    folding = (root / "caseprobe").exists()
+    (root / "CaseProbe").unlink()
+    if not folding:
+        pytest.skip("case-sensitive filesystem")
+    (root / "Foo.txt").write_text("same\n")
+    old = _commit(root, "base")
+    _git(root, "switch", "-qc", "target")
+    _git(root, "mv", "Foo.txt", "foo.txt")
+    target = _commit(root, "lowercase the name")
+    _git(root, "switch", "-q", "main")
+    plan = _plan(root, old, target)
+    work = _candidate(root, state, plan)
+    _finish(work, state)
+
+    status, detail = workspace.publish_workspace(root, work, state, plan, CommitConfig())
+
+    assert status == "published", detail
+    assert "foo.txt" in os.listdir(root) and _git(root, "status", "--porcelain") == b""
+
+
+def test_empty_attribute_values_are_read(repo: tuple[Path, Path]) -> None:
+    root, _ = repo
+    (root / ".gitattributes").write_text("a.txt filter=\n")
+    assert workspace_git.read_attrs(root, [b"a.txt"])[b"a.txt"].filter == b""
+
+
+def test_empty_global_ignore_and_attribute_settings_disable_those_files(repo: tuple[Path, Path]) -> None:
+    root, _ = repo
+    (root / "file").write_text("base\n")
+    _commit(root, "base")
+    _git(root, "config", "core.excludesFile", "")
+    _git(root, "config", "core.attributesFile", "")
+    assert workspace.preflight(root) == "0 staged, 0 unstaged, 0 untracked"
 
 
 def test_preflight_refuses_redirected_and_locked_source(

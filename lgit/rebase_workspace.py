@@ -224,8 +224,10 @@ def _settings(root: Path, layout: dict[str, Any]) -> tuple[dict[str, list[str]],
     auxiliary = [common / "info/attributes", common / "info/exclude"]
     for key, filename in (("core.attributesfile", "attributes"), ("core.excludesfile", "ignore")):
         if key in config:
-            path = Path(last(key)).expanduser()
-            auxiliary.append(path if path.is_absolute() else root / path)
+            # An empty value disables the file, as in Git.
+            if value := last(key):
+                path = Path(value).expanduser()
+                auxiliary.append(path if path.is_absolute() else root / path)
         else:
             xdg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
             auxiliary.append(xdg / "git" / filename)
@@ -1710,7 +1712,7 @@ def _live_private_index(work: Path) -> Entries:
 def _require_overlay_rulings(work: Path, state_dir: Path) -> None:
     if not (state_dir / "model-ledger").is_dir():
         return
-    from .rebase_workers import check_ruling_index
+    from .rebase_oracle import check_ruling_index
 
     if failures := check_ruling_index(work, state_dir):
         raise WorkspaceBlocked("dirty overlay violates an accepted ruling: " + "; ".join(failures))
@@ -1935,12 +1937,21 @@ def _ambient_collision(
     snapshot: dict[str, Any],
     prepared: dict[str, Any],
 ) -> bytes | None:
-    """Find ignored paths a generation would overwrite without inventorying all builds."""
+    """Find ignored paths a generation would overwrite without inventorying all builds.
+
+    On a case-folding checkout a known path is found under any spelling, so a case-only
+    rename is not mistaken for ignored data.
+    """
     old = (
         tree_entries(work, snapshot["anchors"]["tracked-worktree"]).keys()
         | _paths(snapshot["expected"]["untracked"]).keys()
     )
     new = tree_entries(work, prepared["worktree_tree"]).keys() | _paths(prepared["untracked"]).keys()
+
+    def spelling(path: bytes) -> bytes | str:
+        return unicodedata.normalize("NFC", os.fsdecode(path)).casefold() if snapshot["case_folding_checkout"] else path
+
+    known = {spelling(path) for path in old}
     for path in sorted(new - old):
         parts = path.split(b"/")
         full = root
@@ -1952,11 +1963,11 @@ def _ambient_collision(
                 break
             relative = b"/".join(parts[:i])
             if not stat.S_ISDIR(mode):
-                if relative not in old:
+                if spelling(relative) not in known:
                     return relative
                 break
             if i == len(parts):
-                if any(path + b"/" + child not in old for child in _recovery_paths(full)):
+                if any(spelling(path + b"/" + child) not in known for child in _recovery_paths(full)):
                     return path
     return None
 
@@ -2157,16 +2168,33 @@ def _checkout_trees(root: Path, before: str, after: str) -> str | None:
     return None
 
 
-def _finish_checkout(root: Path, journal: dict[str, Any]) -> bool:
-    """Commit the ref of a checkout interrupted after Git installed the candidate index and files."""
-    head = git(root, "symbolic-ref", "-q", "HEAD", allow=(0, 1)).stdout.removesuffix(b"\n")
-    if (
-        head != journal["ref"].encode()
-        or git(root, "diff-index", "--cached", "--quiet", journal["to"], "--", allow=(0, 1)).returncode
-    ):
+def _interrupted_checkout(root: Path, journal: dict[str, Any]) -> bool:
+    """Whether Git installed a ``checkout`` journal's candidate index while the branch still names the old tip."""
+    if not has_commit(root, journal["candidate"]) or _head(root) != {"ref": journal["ref"], "oid": journal["old"]}:
         return False
-    update = ["update-ref", "--create-reflog", "-m", journal["message"], "HEAD", journal["candidate"], journal["old"]]
-    return git(root, *update, allow=(0, 1, 128)).returncode == 0
+    return git(root, "diff-index", "--cached", "--quiet", journal["to"], "--", allow=(0, 1)).returncode == 0
+
+
+def _settle_checkout(root: Path, journal: dict[str, Any], *, finish: bool) -> tuple[str, str]:
+    """Resolve an interrupted checkout: move the branch onto its files, or restore the old files.
+
+    Raises ``WorkspaceBlocked`` when Git refuses, so the journal stays pending for a retry.
+    """
+    if finish:
+        message, candidate, old = journal["message"], journal["candidate"], journal["old"]
+        result = git(root, "update-ref", "--create-reflog", "-m", message, "HEAD", candidate, old, allow=(0, 1, 128))
+        if result.returncode:
+            raise WorkspaceBlocked(
+                f"could not move {journal['ref']} onto the interrupted checkout of {journal['candidate']}: "
+                f"{result.stderr.decode(errors='replace').strip()}; retry lgit rebase --continue"
+            )
+        return "published", f"finished the interrupted checkout of {journal['candidate']}"
+    if failed := _checkout_trees(root, journal["to"], journal["from"]):
+        raise WorkspaceBlocked(
+            f"could not restore the files of the interrupted checkout of {journal['candidate']} ({failed}); "
+            "run lgit rebase --continue to finish it instead"
+        )
+    return "not_applied", f"restored the files of the interrupted checkout of {journal['candidate']}"
 
 
 def _native_checkout_blocker(
@@ -2204,7 +2232,12 @@ def _native_checkout_blocker(
     ):
         return "the verified candidate carries changes beyond its commit"
     delta = _tree_changes(work, source_tree, tip).keys()
-    sides = (read_attrs(root, delta, source=anchors["source"]), read_attrs(work, delta, source=prepared["head"]))
+    # A changed attribute file can give unchanged tracked paths a conversion Git then runs on them.
+    attributes_changed = any(path.rpartition(b"/")[2] == b".gitattributes" for path in delta)
+    sides = (
+        read_attrs(root, delta, source=anchors["source"]),
+        read_attrs(work, tree_entries(work, tip) if attributes_changed else delta, source=prepared["head"]),
+    )
     if converted := next((path for side in sides for path, attrs in side.items() if attrs.protected()), None):
         return f"checking out {os.fsdecode(converted)!r} needs a filter, encoding, or ident conversion"
     if overlap := _ambient_conversion_overlap(root, work, snapshot, prepared):
@@ -2254,7 +2287,8 @@ def _journal_result(path: Path, journal: dict[str, Any], status: str, detail: st
     return status, detail
 
 
-def _recover_publication(root: Path, path: Path) -> dict[str, Any] | None:
+def _recover_publication(root: Path, path: Path, *, finish: bool) -> dict[str, Any] | None:
+    """Settle a pending publication journal; ``finish`` completes an interrupted checkout, else undoes it."""
     if not path.exists():
         return None
     journal = _read(path)
@@ -2264,8 +2298,8 @@ def _recover_publication(root: Path, path: Path) -> dict[str, Any] | None:
         status, detail = _publisher_result(path.parent, journal, "recover")
     elif _receipt(root, journal["ref"], journal["candidate"], journal["message"]):
         status, detail = "published", f"recovered checked branch update to {journal['candidate']}"
-    elif journal["kind"] == "checkout" and _finish_checkout(root, journal):
-        status, detail = "published", f"finished the interrupted checkout of {journal['candidate']}"
+    elif journal["kind"] == "checkout" and _interrupted_checkout(root, journal):
+        status, detail = _settle_checkout(root, journal, finish=finish)
     else:
         status, detail = "not_applied", ""
     _journal_result(path, journal, status, detail)
@@ -2309,6 +2343,17 @@ def _requires_native_checkout(work: Path, prepared: dict[str, Any], source: str)
     return False
 
 
+def describe_publication(root: Path, config: CommitConfig) -> str:
+    """Describe how ``publish_workspace`` would activate a result in this checkout; ``--dry-run`` prints it."""
+    if config.rebase_publisher:
+        return "configured atomic workspace backend"
+    root = root.resolve()
+    ref = _head(root)["ref"]
+    if _isolation(root) != "independent" or ref is None or not ref.startswith("refs/heads/"):
+        return "private handoff (Git publishes only an attached branch under independent isolation)"
+    return "Git: branch update when the live trees stay, checkout when the live checkout is clean, else private handoff"
+
+
 def publish_workspace(
     root: Path,
     work: Path,
@@ -2324,14 +2369,15 @@ def publish_workspace(
     guard_git_environment()
     root, state_dir = root.resolve(), state_dir.resolve()
     path = state_dir / "publication.json"
-    journal = _recover_publication(root, path)
+    journal = _recover_publication(root, path, finish=True)
     if journal is not None and journal["state"] == "stale":
         return "stale", journal["detail"] or "the workspace publisher found that the source changed"
     snapshot = _read(state_dir / "snapshot.json")
     prepared = _read(state_dir / "prepared.json")
     expected, candidate = snapshot["expected"], prepared["head"]
     if journal is not None and journal["state"] == "published":
-        if not _external_installed(root, work, expected, prepared):
+        # Git's reflog receipt proves a built-in activation; files edited since are the user's.
+        if journal["kind"] == "external" and not _external_installed(root, work, expected, prepared):
             return "stale", f"activation of {candidate} was recorded, but the live workspace no longer matches it"
         return "published", journal["detail"] or f"recovered activation of {candidate}"
     ownership = _read(state_dir / "workspace.json")
@@ -2450,16 +2496,20 @@ def publish_workspace(
     return status, detail
 
 
-def remove_workspace(root: Path, state_dir: Path) -> None:
-    """Recover pending activation before releasing only this transaction's own checkout."""
+def remove_workspace(root: Path, state_dir: Path) -> bool:
+    """Settle pending activation, then release only this transaction's own checkout.
+
+    An interrupted checkout is undone rather than finished. Returns whether the result had
+    already been published.
+    """
     root = root.resolve()
     path = state_dir / "workspace.json"
     if not path.exists():
-        return
+        return False
     ownership = _read(path)
     if ownership["root"] != str(root):
         raise LgitError("workspace ownership does not match this source checkout")
-    _recover_publication(root, state_dir / "publication.json")
+    journal = _recover_publication(root, state_dir / "publication.json", finish=False)
     name = ownership["name"]
     token = name.removeprefix("lgit-rebase-")
     if len(token) != 32 or any(c not in "0123456789abcdef" for c in token):
@@ -2482,6 +2532,7 @@ def remove_workspace(root: Path, state_dir: Path) -> None:
                 raise LgitError("transaction-owned workspace directory was replaced")
             _release(work)
     path.unlink(missing_ok=True)
+    return journal is not None and journal["state"] == "published"
 
 
 def _release(work: Path) -> None:
