@@ -42,7 +42,7 @@ dependencies = [
   "tinycss2>=1.5.1",
   "tree-sitter-html>=0.23.2",
   "tree-sitter-kdl>=2.0.0",
-  "tree-sitter-language-pack>=0.13,<0.14",
+  "tree-sitter-language-pack>=0.13,<1.30",
 ]
 
 [project.urls]
