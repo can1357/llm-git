@@ -52,7 +52,6 @@ async def _run_job(base: CommitConfig, job: dict[str, Any], supports_observation
         tool_name="create_changelog_entries",
         progress_label=f"gate {job['id']}",
         cacheable=False,
-        reasoning_effort=base.changelog_reasoning_effort,
     )
     try:
         response = await run_oneshot(config, spec)

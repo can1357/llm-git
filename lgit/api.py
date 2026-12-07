@@ -95,7 +95,6 @@ class OneShotSpec:
     progress_label: str | None = None
     debug: OneShotDebug | Mapping[str, Any] | str | Path | None = None
     cacheable: bool = True
-    reasoning_effort: str | None = None
     user_prefix: str = ""
     timeout_secs: float | None = None
     strict_json: bool = False
@@ -757,8 +756,8 @@ def _openai_request(config: CommitConfig, spec: OneShotSpec) -> dict[str, Any]:
     request: dict[str, Any] = {"model": spec.model, "messages": messages}
     if spec.strict_json:
         request["response_format"] = {"type": "json_object"}
-    if spec.reasoning_effort:
-        request["reasoning_effort"] = spec.reasoning_effort
+    if config.reasoning_effort:
+        request["reasoning_effort"] = config.reasoning_effort
     prompt_cache_key = _openai_prompt_cache_key(config, spec)
     if prompt_cache_key:
         request["prompt_cache_key"] = prompt_cache_key
@@ -993,7 +992,7 @@ def _build_cache_entry(config: CommitConfig, spec: OneShotSpec) -> tuple[Any, st
             system_prompt=spec.system_prompt,
             user_prompt=_oneshot_user(spec),
             api_mode=mode,
-            reasoning_effort=spec.reasoning_effort,
+            reasoning_effort=config.reasoning_effort,
         )
     )
     return cache_obj, key

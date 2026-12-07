@@ -93,6 +93,8 @@ class CommitConfig:
 
     api_base_url: str = DEFAULT_API_BASE_URL
     api_mode: ApiMode = ApiMode.AUTO
+    # Sent as `reasoning_effort` on every chat-completions request; None = provider default.
+    reasoning_effort: str | None = "low"
     api_key: str | None = None
     request_timeout_secs: int = 120
     connect_timeout_secs: int = 30
@@ -130,7 +132,6 @@ class CommitConfig:
     categories: list[CategoryConfig] = field(default_factory=default_categories)
     changelog_enabled: bool = True
     changelog_revise: bool = True
-    changelog_reasoning_effort: str | None = "low"
     map_reduce_enabled: bool = True
     map_reduce_threshold: int = 5000
     map_batch_token_budget: int = 16000
@@ -590,7 +591,7 @@ _FIELD_COERCERS = {
     "classifier_hint": _to_str,
     "changelog_enabled": _to_bool,
     "changelog_revise": _to_bool,
-    "changelog_reasoning_effort": _to_optional_str,
+    "reasoning_effort": _to_optional_str,
     "map_reduce_enabled": _to_bool,
     "map_reduce_threshold": _to_int,
     "map_batch_token_budget": _to_int,

@@ -61,14 +61,11 @@ def test_strip_type_prefix_uppercase_type() -> None:
 
 
 def test_openai_request_reasoning_effort() -> None:
-    config = CommitConfig()
     spec = _summary_spec()
 
-    assert "reasoning_effort" not in api_module._openai_request(config, spec)
-
-    low = api_module.OneShotSpec(operation="changelog", model="m", user_prompt="diff", reasoning_effort="low")
-    assert api_module._openai_request(config, low)["reasoning_effort"] == "low"
-    assert "reasoning_effort" not in api_module._anthropic_request(config, low)
+    assert "reasoning_effort" not in api_module._openai_request(CommitConfig(reasoning_effort=None), spec)
+    assert api_module._openai_request(CommitConfig(), spec)["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in api_module._anthropic_request(CommitConfig(), spec)
 
 
 @pytest.mark.parametrize("supported", [True, False])
