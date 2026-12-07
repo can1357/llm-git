@@ -219,6 +219,29 @@ def test_model_chain_falls_back_on_context_length_without_retrying(monkeypatch: 
     assert response.output == {"summary": "rebuilt the parser"}
 
 
+def test_model_chain_hands_off_unparseable_reply_and_retries_only_the_last(monkeypatch: pytest.MonkeyPatch) -> None:
+    attempted: list[str] = []
+
+    async def reasoning_only(
+        config: CommitConfig,
+        spec: api_module.OneShotSpec,
+        mode: Any,
+    ) -> tuple[dict[str, Any], str, None]:
+        del config, mode
+        attempted.append(spec.model or "")
+        message = {"content": None, "reasoning_content": "<summary>rebuilt the parser</summary>"}
+        return {}, json.dumps({"choices": [{"message": message, "finish_reason": "stop"}]}), None
+
+    monkeypatch.setattr(api_module, "_send_oneshot", reasoning_only)
+    config = CommitConfig(max_retries=2, initial_backoff_ms=0, cache_enabled=False)
+
+    with pytest.raises(LgitError, match="No summary found"):
+        asyncio.run(api_module._run_oneshot_response(config, _chain_spec("lite;haiku")))
+
+    # The primary's unparseable reply goes straight to the fallback; the last candidate keeps its retries.
+    assert attempted == ["gemini-3.1-flash-lite", "claude-haiku-4-5", "claude-haiku-4-5"]
+
+
 def test_model_chain_raises_when_every_candidate_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     attempted: list[str] = []
 

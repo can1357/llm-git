@@ -535,15 +535,19 @@ async def _run_oneshot_response(config: CommitConfig, spec: OneShotSpec) -> OneS
     """Run one request, walking the model chain when a model fails outright.
 
     Each candidate gets the full retry budget; a model that still fails — 5xx
-    stream stalls, refusals, or a context window that cannot hold the prompt —
-    hands off to the next entry of the ``;``-separated chain instead of failing
-    the whole run.
+    stream stalls or a context window that cannot hold the prompt — hands off to
+    the next entry of the ``;``-separated chain instead of failing the whole run.
+    A reply that arrives but cannot be parsed (a refusal, an answer left in
+    ``reasoning_content``) hands off at once: resending the same request mostly
+    replays it, so only the chain's last candidate retries it.
     """
 
     candidates = resolve_model_chain(spec.model or "")
     for idx, candidate in enumerate(candidates):
         try:
-            return await _run_oneshot_attempt(config, replace(spec, model=candidate))
+            return await _run_oneshot_attempt(
+                config, replace(spec, model=candidate), retry_unparsed=idx == len(candidates) - 1
+            )
         except (
             LgitError,
             httpx.TimeoutException,
@@ -565,7 +569,7 @@ def _fallback_reason(exc: Exception) -> str:
     return text if len(text) <= 160 else f"{text[:157]}..."
 
 
-async def _run_oneshot_attempt(config: CommitConfig, spec: OneShotSpec) -> OneShotResponse:
+async def _run_oneshot_attempt(config: CommitConfig, spec: OneShotSpec, *, retry_unparsed: bool) -> OneShotResponse:
     mode = _resolved_mode(config, spec.model or "")
     cache_entry = _build_cache_entry(config, spec)
     if cache_entry is not None:
@@ -587,11 +591,13 @@ async def _run_oneshot_attempt(config: CommitConfig, spec: OneShotSpec) -> OneSh
     last_error: Exception | None = None
     last_retry_from_error = False
     for attempt in range(1, attempts + 1):
+        replied = False
         try:
             request, response_text, cost = await _send_oneshot(config, spec, mode)
             request_json = json.dumps(request, ensure_ascii=False, default=_json_default)
             if not response_text.strip():
                 raise _RetryableResponse("empty response body")
+            replied = True
             response = _parse_oneshot_response(
                 mode, spec.tool_name, spec.operation, response_text, strict_json=spec.strict_json
             )
@@ -614,6 +620,8 @@ async def _run_oneshot_attempt(config: CommitConfig, spec: OneShotSpec) -> OneSh
             TypeError,
         ) as exc:
             _record_failure(config, cache_entry, spec, request_json, response_text, exc)
+            if replied and not retry_unparsed:
+                raise
             last_error = exc
             last_retry_from_error = True
         if attempt < attempts:
