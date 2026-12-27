@@ -233,7 +233,7 @@ wheels = [
 
 [[package]]
 name = "lgit-cli"
-version = "6.0.2"
+version = "6.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "blake3" },
