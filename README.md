@@ -27,6 +27,7 @@
 - **Compose mode** — Splits large staged changes into multiple logical atomic commits
 - **Rewrite mode** — Converts entire git history to conventional commits (with automatic backup)
 - **Rebase** — Preserves local merges by default, resolves provable conflicts without a model, and verifies a private result before publication
+- **Merge** — Merges a branch or commit in place, naming the commit from its GitHub PR and auto-resolving conflicts
 - **Map-reduce analysis** — Parallel per-file analysis for large commits without truncation
 - **Any LLM provider** — Works with Anthropic, OpenAI, OpenRouter, or any OpenAI-compatible API
 
@@ -143,7 +144,7 @@ lgit rebase /path/to/checkout:main       # Use that checkout's committed tip, no
 lgit rebase origin/main --context "Keep the new public API; port local callers"
 ```
 
-`compose`, `rewrite`, `fmt`, `test`, `rebase`, `resolve` and `verify-rebase` are commands only in the first argument position. Put `--dir` and other options after the command. Use `lgit -- compose ...` (or `lgit -- rebase ...`) to pass those words as commit-message context.
+`compose`, `rewrite`, `fmt`, `test`, `merge`, `rebase`, `resolve` and `verify-rebase` are commands only in the first argument position. Put `--dir` and other options after the command. Use `lgit -- compose ...` (or `lgit -- rebase ...`) to pass those words as commit-message context.
 
 A destination can be a ref or a commit ID. Use an explicit `refs/heads/...` to select a local branch when a short name could select a configured upstream instead. A real run can fetch the selected tracking ref; dry-run uses cached refs without checking remote freshness. Dry-run shows the pinned range and pending workspace changes without replay, generators, checks, or model calls. `--onto` makes the positional ref the cutoff instead of the destination. Nothing is pushed.
 
@@ -175,6 +176,15 @@ Rebase requires a complete POSIX checkout. Git text/EOL settings such as `core.a
 If lgit reports unresolved paths, resolve and stage only the listed paths in the **reported private checkout**, then resume from the original repository with `lgit rebase --continue ID`. Leave the private HEAD and the rest of the index alone; don't run `git rebase --continue` yourself. For a pending decision, use `lgit rebase --continue ID --context "..."`. IDs can be omitted only when there is a single matching transaction. If the original checkout changed, start a fresh plan instead of applying a stale result.
 
 For a handoff, set `private` to the reported path and inspect it with `git -C "$private" log -1`, `git -C "$private" diff --cached`, `git -C "$private" diff`, and `git -C "$private" status --short`. Don't edit a verified handoff: that invalidates it for publication. You can configure an authorized publisher and rerun `lgit rebase --continue ID` to attempt publication. Start a new transaction if you change the verification checks. `lgit rebase --abort ID` cleans up the owned transaction after any required recovery; it doesn't undo an already published rebase.
+
+### Merge a branch or commit
+
+```bash
+lgit merge origin/topic                 # Merge and auto-resolve conflicts
+lgit merge 0123456                      # Commit ID, tag, or any other revision
+```
+
+`merge` accepts any revision Git can resolve and always creates a merge commit. When the checkout has a GitHub remote and the target or commit is associated with a pull request, the message is `Merge #1251: <PR title> (@author)`; otherwise Git's default merge message is kept. Conflicts use the same deterministic drivers and models as `resolve`. Unresolvable paths leave the merge in progress with exit `2`; fix them, stage them, and run `git commit --no-edit --cleanup=strip`, or abort with `git merge --abort`.
 
 ### Resolve an existing conflict
 

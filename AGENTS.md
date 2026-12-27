@@ -8,7 +8,8 @@ Git commit message generator using AI via LiteLLM (or any OpenAI-compatible API)
 3. **Rewrite mode** (`lgit rewrite`): Batch rewriting of git history to conventional format
 4. **Format mode** (`lgit fmt`): commits only the formatting-only part of pending changes as `style:`, no LLM
 5. **History commands** (`lgit rebase`, `lgit resolve`, `lgit verify-rebase`): private verified rebases, conflict resolution in the current checkout, and read-only rewrite audits
-6. **Fixture tests** (`lgit test`): golden-file checks of message generation
+6. **Merge mode** (`lgit merge REF`): merges a branch/commit into the current checkout as a merge commit, derives `Merge #N: <PR title> (@author)` from the associated GitHub PR when present, and auto-resolves conflicts
+7. **Fixture tests** (`lgit test`): golden-file checks of message generation
 
 **Two-phase generation (standard mode):**
 1. Analysis phase: Extract 0-6 detail points from diff using Sonnet/Opus
@@ -44,6 +45,10 @@ uv run lgit compose --max-commits 3         # Limit to 3 commits
 uv run lgit fmt                             # style: reformatted N files
 uv run lgit fmt --dry-run                   # List files without committing
 
+# Merge mode - merge a branch/commit in place, auto-resolving conflicts when possible
+uv run lgit merge origin/topic              # Merge using PR metadata and auto-resolve conflicts
+uv run lgit merge HEAD~1                    # Any resolvable revision works
+
 # Rewrite mode - regenerate history's commit messages (creates a backup branch)
 uv run lgit rewrite --preview 10            # Preview the first 10 commits
 
@@ -52,7 +57,7 @@ uv run lgit test --list                     # List fixtures
 uv run lgit test --filter NAME              # Run matching fixtures
 ```
 
-Mode features are leading command words (`compose`, `rewrite`, `fmt`, `test`, `rebase`, `resolve`, `verify-rebase`), each with its own parser in `lgit/cli.py` (`_command_parser`); anything else is standard mode, where the words become commit-message context. `lgit -- WORD ...` passes a command word as context.
+Mode features are leading command words (`compose`, `rewrite`, `fmt`, `test`, `rebase`, `resolve`, `verify-rebase`, `merge`), each with its own parser in `lgit/cli.py` (`_command_parser`); anything else is standard mode, where the words become commit-message context. `lgit -- WORD ...` passes a command word as context.
 
 After `uv tool install .` (or installing the wheel) the `lgit` command is on `PATH` directly, no `uv run` prefix needed.
 
@@ -84,6 +89,7 @@ uv run pytest -k truncate                    # Match by name
 - `map_reduce` - Parallel per-file analysis for large diffs
 - `markdown_output` - Markdown rendering and heuristic fallback summary
 - `mechanical` - Hunk-level judgments: every hunk of a prompt-bound diff gets a mechanical probability and an intent kind; follow-through hunks (imports, call sites, formatting, generated output) become one-line markers, the rest carry a `[judged: <type>]` hint on their `@@` header
+- `merge` - `lgit merge REF`: GitHub PR lookup via the origin remote, descriptive merge commit message, and live-checkout conflict auto-resolution
 - `models` - Type-safe commit types, scopes, summaries; model-name resolution; compose data types
 - `normalization` - Unicode normalization, commit message formatting
 - `patch` - Hunk-level staging for compose mode

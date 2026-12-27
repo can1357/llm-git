@@ -358,8 +358,12 @@ async def run_resolve(
     paths: Sequence[str] = (),
     dry_run: bool = False,
     context: str = "",
+    announce: bool = True,
 ) -> int:
-    """Resolve literal selected conflict paths. Exit 2 indicates selected work still pending."""
+    """Resolve literal selected conflict paths. Exit 2 indicates selected work still pending.
+
+    ``announce=False`` suppresses the uncontinued-operation notice for callers that commit themselves.
+    """
     guard_git_environment()
     root = root.resolve()
     work = _path(root, "rev-parse", "--show-toplevel").resolve()
@@ -375,7 +379,17 @@ async def run_resolve(
                 print(f"an interrupted installation needs recovery: {store / 'install.json'}")
             else:
                 recover_install(work, index, store)
-        return await _resolve(work, gitdir, index, store, config, selection, dry_run=dry_run, context=context)
+        return await _resolve(
+            work,
+            gitdir,
+            index,
+            store,
+            config,
+            selection,
+            dry_run=dry_run,
+            context=context,
+            announce=announce,
+        )
     except (RebasePaused, OSError) as exc:
         print(f"resolve paused: {exc}")
         return 2
@@ -391,6 +405,7 @@ async def _resolve(
     *,
     dry_run: bool,
     context: str,
+    announce: bool = True,
 ) -> int:
     conflicts = unmerged(work)
     indexed = index_entries(work)
@@ -670,5 +685,6 @@ async def _resolve(
     if left:
         print(f"{len(left)} selected path(s) still unmerged; resolve manually or rerun with additional context.")
         return 2
-    print("Selected paths are resolved. Git operation was not continued.")
+    if announce:
+        print("Selected paths are resolved. Git operation was not continued.")
     return 0

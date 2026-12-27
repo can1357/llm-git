@@ -71,6 +71,7 @@ _COMMANDS = {
     "rebase": "Prepare and verify a rebase in an isolated checkout.",
     "resolve": "Resolve selected unmerged paths in the current checkout without advancing Git.",
     "verify-rebase": "Audit a rewritten commit range without touching the checkout or contacting a model.",
+    "merge": "Merge a branch or commit into the current checkout using its GitHub PR title and author.",
 }
 # Options whose value is a filesystem path; shell completions offer files for them.
 _PATH_OPTIONS = ("--reorder", "--config", "--dir", "--debug-output", "--trace-output", "--fixtures-dir", "--report")
@@ -90,8 +91,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="lgit",
         description="Generate conventional git commit messages with an LLM.",
         epilog=(
-            "Commands: compose, rewrite, fmt, test, rebase WHERE, resolve [PATH ...], verify-rebase OLD_TIP. "
-            "Use 'lgit COMMAND --help' for details, or 'lgit -- WORD ...' for commit-message context."
+            "Commands: compose, rewrite, fmt, test, rebase WHERE, resolve [PATH ...], verify-rebase OLD_TIP, "
+            "merge REF. Use 'lgit COMMAND --help' for details, or 'lgit -- WORD ...' for commit-message context."
         ),
         allow_abbrev=False,
     )
@@ -238,6 +239,13 @@ def _command_parser(command: str) -> argparse.ArgumentParser:
                 "--abort", nargs="?", const="", metavar="ID", help="abort a private rebase transaction"
             )
             parser.epilog = "Local merges are preserved unless --no-merges is given. A private handoff does not change the live checkout."
+        case "merge":
+            parser.add_argument("target", metavar="REF", help="branch, tag, commit, or other revision to merge")
+            parser.epilog = (
+                "Always creates a merge commit. A matching GitHub PR supplies the message "
+                "'Merge #N: title (@author)'; conflicts are resolved automatically when possible, "
+                "and unresolved paths leave the merge in progress."
+            )
     _add_common_arguments(
         parser,
         debug_help=_LLM_DEBUG_HELP if command == "compose" else "write timing artifacts to DIR",
@@ -343,6 +351,12 @@ async def run_cli(args: argparse.Namespace) -> int:
         with profile.section("init_git_command_settings", collector):
             git.init_git_command_settings(config)
 
+        if command == "merge":
+            with profile.section("ensure_git_repo", collector):
+                git.ensure_git_repo(args.dir)
+            with profile.section(command, collector):
+                return await _run_merge_command(args, config)
+
         if command in ("rebase", "resolve"):
             with profile.section(command, collector):
                 return await _run_history_command(args, config)
@@ -372,6 +386,15 @@ async def run_cli(args: argparse.Namespace) -> int:
         finally:
             if trace_guard is not None:
                 trace_guard.close()
+
+
+async def _run_merge_command(args: argparse.Namespace, config: CommitConfig) -> int:
+    from .merge import run_merge
+
+    try:
+        return await run_merge(Path(args.dir), config, target=args.target)
+    finally:
+        _print_llm_spend()
 
 
 async def _run_history_command(args: argparse.Namespace, config: CommitConfig) -> int:
@@ -658,7 +681,7 @@ async def _run_test_mode(args: argparse.Namespace, config: CommitConfig) -> int:
 
 
 def _load_config(args: argparse.Namespace) -> CommitConfig:
-    if args.command in ("rebase", "resolve"):
+    if args.command in ("rebase", "resolve", "merge"):
         return CommitConfig.load(args.config, resolve_secrets=False)
     # fmt never calls a model, so it must not run secret commands such as `api_key = "!cmd"`.
     config = CommitConfig.load(args.config, resolve_secrets=args.command != "fmt")
